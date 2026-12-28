@@ -1,0 +1,428 @@
+namespace syslens
+
+priv fn proc_stat_line(pid: u64, comm: str, state: str, ppid: u64, threads: str) -> str {
+    "$pid ($comm) $state $ppid 1 1 1 0 -1 4194304 10 0 0 0 5 6 0 0 20 $threads 0 123456 1048576 256 0 0"
+}
+
+priv fn proc_status_text(rss_kb: u64) -> str {
+    let text = "Name:\tworker\n"
+    text.push("State:\tS (sleeping)\n")
+    text.push("Uid:\t1000\t1001\t1002\t1003\n")
+    text.push("Gid:\t2000\t2001\t2002\t2003\n")
+    text.push("VmSize:\t4096 kB\n")
+    text.push("VmRSS:\t$rss_kb kB\n")
+    text.push("Threads:\t2\n")
+    text
+}
+
+priv fn proc_stat_error_of(text: str) -> ProcessError {
+    let bytes: [u8] = text
+    try {
+        let _ = parse_process_stat(bytes, "stat")?
+        ProcessError { source: "", line: 0, message: "expected parse_process_stat to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn proc_status_error_of(text: str) -> ProcessError {
+    let bytes: [u8] = text
+    try {
+        let _ = parse_process_status(bytes, "status")?
+        ProcessError { source: "", line: 0, message: "expected parse_process_status to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn proc_summary(pid: u64, ppid: u64, state: u8, name: str, rss_bytes: u64) -> ProcessSummary {
+    ProcessSummary { pid, ppid, state, name: name.clone(), rss_bytes }
+}
+
+priv fn proc_sample_report() -> ProcessReport {
+    ProcessReport {
+        processes: [
+            proc_summary(5, 1, 'S', "beta", 100),
+            proc_summary(2, 0, 'R', "alpha", 500),
+            proc_summary(9, 5, 'S', "gamma", 500),
+        ],
+        warnings: ["first warning"],
+    }
+}
+
+priv fn proc_command_line(parts: [str]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    for part in parts {
+        bytes.push_str(part)
+        bytes.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "parse_pid_name accepts positive decimal pids and ignores other names" {
+    assert parse_pid_name("1") is .Some(1)
+    assert parse_pid_name("4194304") is .Some(4194304)
+    assert parse_pid_name("18446744073709551615") is .Some(std.u64.MAX)
+    assert parse_pid_name("0") is .None
+    assert parse_pid_name("") is .None
+    assert parse_pid_name("self") is .None
+    assert parse_pid_name("12a") is .None
+    assert parse_pid_name("-12") is .None
+    assert parse_pid_name("18446744073709551616") is .None
+}
+
+test "process stat parses comm with spaces and parentheses" {
+    let text = proc_stat_line(123, "worker (one) two", "S", 45, "7")
+    let stat = parse_process_stat(text, "/proc/123/stat")?
+    assert stat.pid == 123
+    assert stat.ppid == 45
+    assert stat.state == 'S'
+    assert stat.name == "worker (one) two"
+    assert stat.threads == 7
+}
+
+test "process stat rejects malformed records with source and line" {
+    let e = proc_stat_error_of("123 worker S 1 1\n")
+    assert e.source == "stat" && e.line == 1
+    assert e.message.contains("expected '(' after process id")
+
+    let e = proc_stat_error_of("abc (x) S 1 1\n")
+    assert e.message.contains("invalid process id")
+
+    let e = proc_stat_error_of("0 (x) S 1 1\n")
+    assert e.message.contains("process id must be positive")
+
+    let e = proc_stat_error_of("123 (x S 1 1\n")
+    assert e.message.contains("missing ')' after process name")
+
+    let e = proc_stat_error_of("123 () S 1 1\n")
+    assert e.message.contains("malformed process name")
+
+    let e = proc_stat_error_of("123 (x)S 1 1\n")
+    assert e.message.contains("missing state after process name")
+
+    let e = proc_stat_error_of(proc_stat_line(123, "x", "SS", 1, "1"))
+    assert e.message.contains("invalid process state")
+
+    let e = proc_stat_error_of("123 (x) S 1 2\n")
+    assert e.message.contains("expected at least 18 fields after process name")
+
+    let e = proc_stat_error_of("123 (x) S nope 1 1 1 0 -1 4194304 10 0 0 0 5 6 0 0 20 0 1 0 123456")
+    assert e.message.contains("invalid parent process id")
+
+    let e = proc_stat_error_of(proc_stat_line(123, "x", "S", 1, "many"))
+    assert e.message.contains("invalid thread count")
+}
+
+test "process status parses uid, gid, and memory fields" {
+    let text = "Name:\tbash\r\n"
+    text.push("Uid:\t1000\t1001\t1002\t1003\r\n")
+    text.push("Gid:\t2000\t2001\t2002\t2003\r\n")
+    text.push("VmSize:\t   10240 kB\r\n")
+    text.push("VmRSS:\t    1024 kB\r\n")
+    text.push("Threads:\t3\r\n")
+    let status = parse_process_status(text, "/proc/42/status")?
+    assert status.uid == 1000
+    assert status.gid == 2000
+    assert status.vm_size_bytes == 10485760
+    assert status.vm_rss_bytes == 1048576
+}
+
+test "process status allows kernel threads without Vm fields" {
+    let text = "Name:\tkthreadd\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"
+    let status = parse_process_status(text, "/proc/2/status")?
+    assert status.uid == 0 && status.gid == 0
+    assert status.vm_size_bytes == 0 && status.vm_rss_bytes == 0
+}
+
+test "process status rejects missing or malformed fields" {
+    let e = proc_status_error_of("Gid:\t0\t0\t0\t0\n")
+    assert e.line == 0 && e.message.contains("missing Uid field")
+
+    let e = proc_status_error_of("Uid:\t0\t0\t0\t0\n")
+    assert e.line == 0 && e.message.contains("missing Gid field")
+
+    let e = proc_status_error_of("Uid 1000\n")
+    assert e.line == 1 && e.message.contains("expected 'Key: value'")
+
+    let e = proc_status_error_of("Uid:\nGid:\t0\n")
+    assert e.line == 1 && e.message.contains("missing value for Uid")
+
+    let e = proc_status_error_of("Uid:\tabc\nGid:\t0\n")
+    assert e.line == 1 && e.message.contains("invalid number for Uid")
+
+    let e = proc_status_error_of("Uid:\t0\nGid:\tabc\n")
+    assert e.line == 2 && e.message.contains("invalid number for Gid")
+
+    let e = proc_status_error_of("Uid:\t0\nGid:\t0\nVmSize:\t10 20 30\n")
+    assert e.line == 3 && e.message.contains("invalid value for VmSize")
+
+    let e = proc_status_error_of("Uid:\t0\nGid:\t0\nVmRSS:\tmissing kB\n")
+    assert e.line == 3 && e.message.contains("invalid number for VmRSS")
+
+    let e = proc_status_error_of("Uid:\t0\nGid:\t0\nVmRSS:\t10 MB\n")
+    assert e.line == 3 && e.message.contains("unsupported unit for VmRSS (expected kB)")
+
+    let e = proc_status_error_of("Uid:\t0\nGid:\t0\nVmSize:\t18446744073709551615 kB\n")
+    assert e.line == 3 && e.message.contains("overflows bytes")
+}
+
+test "display_command_line joins argv and escapes control bytes" {
+    let empty: [u8] = []
+    assert display_command_line(empty) == ""
+
+    let hello: [u8] = [101u8, 99, 104, 111, 0, 104, 105, 0]
+    assert display_command_line(hello) == "echo hi"
+
+    let sparse: [u8] = [97u8, 0, 0, 98, 0]
+    assert display_command_line(sparse) == "a b"
+
+    let raw: [u8] = [47u8, 92, 10, 255]
+    let escaped = display_command_line(raw)
+    let expected: str = "/"
+    expected.push("\\\\")
+    expected.push("\\x0a")
+    expected.push("\\xff")
+    assert escaped == expected
+}
+
+test "arrange_processes sorts, limits, and keeps warnings" {
+    let by_pid = arrange_processes(move proc_sample_report(), ProcessSort.Pid, .None)
+    assert by_pid.processes.len() == 3
+    assert by_pid.processes[0].pid == 2
+    assert by_pid.processes[1].pid == 5
+    assert by_pid.processes[2].pid == 9
+    assert by_pid.warnings.len() == 1 && by_pid.warnings[0] == "first warning"
+
+    let by_rss = arrange_processes(move proc_sample_report(), ProcessSort.Rss, .Some(2))
+    assert by_rss.processes.len() == 2
+    assert by_rss.processes[0].pid == 2 && by_rss.processes[0].rss_bytes == 500
+    assert by_rss.processes[1].pid == 9 && by_rss.processes[1].rss_bytes == 500
+    assert by_rss.warnings.len() == 1
+
+    let by_name = arrange_processes(move proc_sample_report(), ProcessSort.Name, .None)
+    assert by_name.processes[0].name == "alpha"
+    assert by_name.processes[1].name == "beta"
+    assert by_name.processes[2].name == "gamma"
+
+    let none = arrange_processes(move proc_sample_report(), ProcessSort.Pid, .Some(0))
+    assert none.processes.len() == 0
+    assert none.warnings.len() == 1
+
+    let all = arrange_processes(move proc_sample_report(), ProcessSort.Pid, .Some(99))
+    assert all.processes.len() == 3
+}
+
+test "render_processes aligns columns and handles empty reports" {
+    let report = ProcessReport {
+        processes: [
+            proc_summary(1, 0, 'R', "init", 0),
+            proc_summary(12345, 999, 'S', "longer-name", 5242880),
+        ],
+        warnings: [],
+    }
+    let expected = "  PID  PPID  STATE      RSS  COMMAND\n"
+    expected.push("    1     0  R          0 B  init\n")
+    expected.push("12345   999  S      5.0 MiB  longer-name\n")
+    assert render_processes(report) == expected
+
+    let empty = ProcessReport { processes: [], warnings: [] }
+    assert render_processes(empty) == "No processes to display.\n"
+}
+
+test "render_process prints labelled detail and optional fields" {
+    let detail = ProcessDetail {
+        pid: 42,
+        ppid: 1,
+        state: 'S',
+        name: "bash",
+        threads: 2,
+        uid: 1000,
+        gid: 1000,
+        vm_size_bytes: 10485760,
+        vm_rss_bytes: 1048576,
+        command_line: proc_command_line(["bash", "-c", "echo hi"]),
+        exe: .Some("/bin/bash"),
+        cwd: .Some("/home/user"),
+        open_fds: .Some(3),
+    }
+    let expected = "PID      42\n"
+    expected.push("Name     bash\n")
+    expected.push("State    S\n")
+    expected.push("PPID     1\n")
+    expected.push("Threads  2\n")
+    expected.push("UID      1000\n")
+    expected.push("GID      1000\n")
+    expected.push("VM size  10.0 MiB\n")
+    expected.push("RSS      1.0 MiB\n")
+    expected.push("Command  bash -c echo hi\n")
+    expected.push("Exe      /bin/bash\n")
+    expected.push("CWD      /home/user\n")
+    expected.push("FDs      3\n")
+    assert render_process(detail) == expected
+
+    let kernel = ProcessDetail {
+        pid: 2,
+        ppid: 0,
+        state: 'I',
+        name: "kthreadd",
+        threads: 1,
+        uid: 0,
+        gid: 0,
+        vm_size_bytes: 0,
+        vm_rss_bytes: 0,
+        command_line: [],
+        exe: .None,
+        cwd: .None,
+        open_fds: .None,
+    }
+    let rendered = render_process(kernel)
+    assert rendered.contains("Command  [kthreadd]\n")
+    assert rendered.contains("VM size  0 B\n")
+    assert rendered.contains("RSS      0 B\n")
+    assert rendered.ends_with("Exe      unavailable\nCWD      unavailable\nFDs      unavailable\n")
+}
+
+test "render_process escapes unusual paths for display" {
+    let detail = ProcessDetail {
+        pid: 7,
+        ppid: 1,
+        state: 'S',
+        name: "odd",
+        threads: 1,
+        uid: 0,
+        gid: 0,
+        vm_size_bytes: 0,
+        vm_rss_bytes: 0,
+        command_line: [],
+        exe: .Some("/opt/a\\b"),
+        cwd: .Some("/tmp/tab\there"),
+        open_fds: .None,
+    }
+    let rendered = render_process(detail)
+    assert rendered.contains("Exe      /opt/a\\\\b\n")
+    assert rendered.contains("CWD      /tmp/tab\\x09here\n")
+}
+
+@target(os: "linux")
+test "read_processes reads fake procfs, skips vanished entries, and warns on bad records" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/5")?
+        std.sys.Fs.make_dir_all("/proc/20")?
+        std.sys.Fs.make_dir_all("/proc/99")?
+        std.sys.Fs.make_dir_all("/proc/98")?
+        std.sys.Fs.make_dir_all("/proc/7")?
+        std.sys.Fs.make_dir_all("/proc/sys")?
+
+        std.sys.write_text("/proc/5/stat", proc_stat_line(5, "alpha", "S", 1, "1"))?
+        std.sys.write_text("/proc/5/status", proc_status_text(1000))?
+        std.sys.write_text("/proc/20/stat", proc_stat_line(20, "beta (x)", "R", 5, "2"))?
+        std.sys.write_text("/proc/20/status", proc_status_text(2048))?
+
+        // Exits between reading stat and status: skipped without a warning.
+        std.sys.write_text("/proc/7/stat", proc_stat_line(7, "gone", "S", 1, "1"))?
+
+        std.sys.write_text("/proc/98/stat", proc_stat_line(98, "badstatus", "S", 1, "1"))?
+        std.sys.write_text("/proc/98/status", "broken\n")?
+        std.sys.write_text("/proc/99/stat", "bad\n")?
+        std.sys.write_text("/proc/99/status", proc_status_text(1))?
+
+        let report = read_processes()?
+        assert report.processes.len() == 2
+        assert report.processes[0].pid == 5 && report.processes[0].ppid == 1
+        assert report.processes[0].name == "alpha" && report.processes[0].state == 'S'
+        assert report.processes[0].rss_bytes == 1024000
+        assert report.processes[1].pid == 20 && report.processes[1].ppid == 5
+        assert report.processes[1].name == "beta (x)" && report.processes[1].state == 'R'
+        assert report.processes[1].rss_bytes == 2097152
+
+        assert report.warnings.len() == 2
+        assert report.warnings[0].contains("pid 98")
+        assert report.warnings[0].contains("expected 'Key: value'")
+        assert report.warnings[1].contains("pid 99")
+        assert report.warnings[1].contains("expected 'pid (comm) state ...'")
+    }
+}
+
+@target(os: "linux")
+test "read_processes reports an unreadable proc root" {
+    provide { std.sys.MemFs } {
+        let e = try {
+            let _ = read_processes()?
+            ProcessError { source: "", line: 0, message: "expected read_processes to fail" }
+        } catch {
+            e => e
+        }
+        assert e.source == "/proc" && e.line == 0
+        assert e.message.contains("cannot list /proc")
+    }
+}
+
+@target(os: "linux")
+test "read_process_detail reads the required files and optional descriptors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/42/fd")?
+        std.sys.write_text("/proc/42/stat", proc_stat_line(42, "worker", "S", 1, "2"))?
+        std.sys.write_text("/proc/42/status", proc_status_text(2048))?
+        std.sys.Fs.write("/proc/42/cmdline", proc_command_line(["worker", "--flag"]))?
+        std.sys.Fs.write("/proc/42/fd/0", [0u8])?
+        std.sys.Fs.write("/proc/42/fd/1", [1u8])?
+
+        let detail = read_process_detail(42)?
+        assert detail.pid == 42 && detail.ppid == 1
+        assert detail.state == 'S' && detail.name == "worker"
+        assert detail.threads == 2
+        assert detail.uid == 1000 && detail.gid == 2000
+        assert detail.vm_size_bytes == 4194304
+        assert detail.vm_rss_bytes == 2097152
+        assert display_command_line(detail.command_line) == "worker --flag"
+        assert detail.exe is .None && detail.cwd is .None
+        assert detail.open_fds is .Some(2)
+
+        std.sys.Fs.make_dir_all("/proc/43")?
+        std.sys.write_text("/proc/43/stat", proc_stat_line(43, "quiet", "S", 1, "1"))?
+        std.sys.write_text("/proc/43/status", proc_status_text(0))?
+        std.sys.write_text("/proc/43/cmdline", "")?
+        let quiet = read_process_detail(43)?
+        assert quiet.open_fds is .None
+        assert quiet.command_line.len() == 0
+    }
+}
+
+@target(os: "linux")
+test "read_process_detail rejects a missing process and a mismatched stat record" {
+    provide { std.sys.MemFs } {
+        let missing = try {
+            let _ = read_process_detail(999)?
+            ProcessError { source: "", line: 0, message: "expected read_process_detail to fail" }
+        } catch {
+            e => e
+        }
+        assert missing.source == "/proc/999/stat" && missing.line == 0
+        assert missing.message.contains("cannot read /proc/999/stat")
+
+        std.sys.Fs.make_dir_all("/proc/42")?
+        std.sys.write_text("/proc/42/stat", proc_stat_line(7, "wrong", "S", 1, "1"))?
+        std.sys.write_text("/proc/42/status", proc_status_text(0))?
+        std.sys.write_text("/proc/42/cmdline", "")?
+        let mismatch = try {
+            let _ = read_process_detail(42)?
+            ProcessError { source: "", line: 0, message: "expected read_process_detail to fail" }
+        } catch {
+            e => e
+        }
+        assert mismatch.source == "/proc/42/stat" && mismatch.line == 1
+        assert mismatch.message.contains("does not match requested path 42")
+    }
+}
+
+@target(os: "linux")
+test "read_processes lists live procfs processes" {
+    provide { std.sys.SystemFs } {
+        let report = read_processes()?
+        assert report.processes.len() > 0
+        for process in report.processes {
+            assert process.pid > 0
+        }
+    }
+}

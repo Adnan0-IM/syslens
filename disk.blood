@@ -268,25 +268,6 @@ pub fn collect_disk() -> DiskReport needs { std.sys.Fs, StatvfsSys } fails { Dis
     DiskReport { entries, warnings }
 }
 
-priv fn pad_right(text: str, width: u64) -> str {
-    let out = text.clone()
-    while out.len() < width {
-        out.push(" ")
-    }
-    out
-}
-
-priv fn pad_left(text: str, width: u64) -> str {
-    let out: str = ""
-    if text.len() < width {
-        for _ in 0..(width - text.len()) {
-            out.push(" ")
-        }
-    }
-    out.push(text)
-    out
-}
-
 /// Stable, plain-text table of mounted filesystem capacity.
 pub fn render_disk(report: DiskReport) -> str {
     if report.entries.len() == 0 {

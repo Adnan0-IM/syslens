@@ -34,3 +34,10 @@ test "percentage formatting keeps decimal places" {
     assert show_permille(5) == "0.5%"
     assert show_permille(1000) == "100.0%"
 }
+
+test "padding helpers align without truncating" {
+    assert pad_left("7", 4) == "   7"
+    assert pad_right("ab", 4) == "ab  "
+    assert pad_left("long", 2) == "long"
+    assert pad_right("long", 2) == "long"
+}

@@ -1,0 +1,585 @@
+/// Linux `/proc/[0-9]*` process reading, parsing, sorting, and rendering.
+namespace syslens
+
+const PROC_ROOT: str = "/proc"
+const PROC_HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+@derive(cli.Value, Copy, Eq)
+pub enum ProcessSort {
+    @cli.Value(name: "pid")
+    Pid,
+    @cli.Value(name: "rss")
+    Rss,
+    @cli.Value(name: "name")
+    Name,
+}
+
+@derive(Eq)
+pub struct ProcessStat {
+    pub pid: u64
+    pub ppid: u64
+    pub state: u8
+    pub name: str
+    pub threads: u64
+}
+
+@derive(Copy, Eq)
+pub struct ProcessStatus {
+    pub uid: u64
+    pub gid: u64
+    pub vm_size_bytes: u64
+    pub vm_rss_bytes: u64
+}
+
+@derive(Eq)
+pub struct ProcessSummary {
+    pub pid: u64
+    pub ppid: u64
+    pub state: u8
+    pub name: str
+    pub rss_bytes: u64
+}
+
+@derive(Eq)
+pub struct ProcessReport {
+    pub processes: Vec<ProcessSummary>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq)
+pub struct ProcessDetail {
+    pub pid: u64
+    pub ppid: u64
+    pub state: u8
+    pub name: str
+    pub threads: u64
+    pub uid: u64
+    pub gid: u64
+    pub vm_size_bytes: u64
+    pub vm_rss_bytes: u64
+    pub command_line: Vec<u8>
+    pub exe: Option<str>
+    pub cwd: Option<str>
+    pub open_fds: Option<u64>
+}
+
+@derive(Eq)
+pub struct ProcessError {
+    pub source: str
+    pub line: u64
+    pub message: str
+}
+
+/// A message suitable for the program's error prefix.
+pub fn ProcessError.detail(e: ProcessError) -> str {
+    if e.line > 0 {
+        "${e.message} (${e.source}:${e.line})"
+    } else {
+        "${e.message} (${e.source})"
+    }
+}
+
+priv fn proc_fail_at(source: str, line: u64, message: str) -> ProcessError {
+    ProcessError { source: source.clone(), line, message: message.clone() }
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn byte_ranges(data: [u8]) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        while i < n && is_space(data[i]) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_space(data[i]) {
+            i += 1
+        }
+        ranges.push((start, i))
+    }
+    ranges
+}
+
+priv fn parse_decimal(token: [u8]) -> Option<u64> {
+    if token.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for b in token {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit: u64 = (b - '0').to_u64()
+        let next: u64 = try {
+            std.u64.checked_add(std.u64.checked_mul(value, 10)?, digit)?
+        } catch {
+            std.Overflow {} => return .None,
+        }
+        value = next
+    }
+    .Some(value)
+}
+
+/// Parse a numeric `/proc` directory name as a positive PID. Non-numeric
+/// entries such as `self` and `sys` are ignored by callers.
+pub fn parse_pid_name(name: str) -> Option<u64> {
+    let bytes: [u8] = name
+    let Some(pid) = parse_decimal(bytes) else {
+        return .None
+    }
+    if pid == 0 {
+        .None
+    } else {
+        .Some(pid)
+    }
+}
+
+priv fn find_byte(data: [u8], needle: u8) -> Option<u64> {
+    for i in 0..data.len() {
+        if data[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_last_byte(data: [u8], needle: u8) -> Option<u64> {
+    let i = data.len()
+    while i > 0 {
+        i -= 1
+        if data[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parse one `/proc/<pid>/stat` record. The command name is taken between the
+/// first `(` and the last `)`, so spaces and parentheses inside it survive.
+pub fn parse_process_stat(data: [u8], source: str) -> ProcessStat fails { ProcessError } {
+    let Some(pid_end) = find_byte(data, ' ') else {
+        fail proc_fail_at(source, 1, "expected 'pid (comm) state ...'")
+    }
+    let Some(pid) = parse_decimal(data[0..pid_end]) else {
+        fail proc_fail_at(source, 1, "invalid process id")
+    }
+    if pid == 0 {
+        fail proc_fail_at(source, 1, "process id must be positive")
+    }
+    if pid_end + 1 >= data.len() || data[pid_end + 1] != '(' {
+        fail proc_fail_at(source, 1, "expected '(' after process id")
+    }
+    let Some(close) = find_last_byte(data, ')') else {
+        fail proc_fail_at(source, 1, "missing ')' after process name")
+    }
+    if close <= pid_end + 2 {
+        fail proc_fail_at(source, 1, "malformed process name")
+    }
+    let name = display_bytes(data[pid_end + 2..close])
+    if close + 1 >= data.len() || data[close + 1] != ' ' {
+        fail proc_fail_at(source, 1, "missing state after process name")
+    }
+    let tail = data[close + 2..]
+    let tokens = byte_ranges(tail)
+    if tokens.len() < 18 {
+        fail proc_fail_at(source, 1, "expected at least 18 fields after process name")
+    }
+    let state_range = tokens[0]
+    if state_range.1 - state_range.0 != 1 {
+        fail proc_fail_at(source, 1, "invalid process state")
+    }
+    let state = tail[state_range.0]
+    if state < 0x21 || state > 0x7e {
+        fail proc_fail_at(source, 1, "invalid process state")
+    }
+    let ppid_range = tokens[1]
+    let Some(ppid) = parse_decimal(tail[ppid_range.0..ppid_range.1]) else {
+        fail proc_fail_at(source, 1, "invalid parent process id")
+    }
+    let threads_range = tokens[17]
+    let Some(threads) = parse_decimal(tail[threads_range.0..threads_range.1]) else {
+        fail proc_fail_at(source, 1, "invalid thread count")
+    }
+    ProcessStat { pid, ppid, state, name, threads }
+}
+
+priv fn bytes_eq_text(data: [u8], text: str) -> bool {
+    if data.len() != text.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_status_kb(value: [u8], source: str, line: u64, key: str) -> u64 fails { ProcessError } {
+    let tokens = byte_ranges(value)
+    if tokens.len() == 0 || tokens.len() > 2 {
+        fail proc_fail_at(source, line, "invalid value for $key: expected '<number> kB'")
+    }
+    let number_range = tokens[0]
+    let Some(number) = parse_decimal(value[number_range.0..number_range.1]) else {
+        fail proc_fail_at(source, line, "invalid number for $key")
+    }
+    if tokens.len() == 2 {
+        let unit_range = tokens[1]
+        if !bytes_eq_text(value[unit_range.0..unit_range.1], "kB") {
+            fail proc_fail_at(source, line, "unsupported unit for $key (expected kB)")
+        }
+    }
+    try {
+        std.u64.checked_mul(number, 1024)?
+    } catch {
+        std.Overflow {} => fail proc_fail_at(source, line, "value for $key overflows bytes"),
+    }
+}
+
+/// Parse the fields SysLens needs from `/proc/<pid>/status`. Kernel threads may
+/// lack the Vm fields, which default to zero; Uid and Gid are required.
+pub fn parse_process_status(data: [u8], source: str) -> ProcessStatus fails { ProcessError } {
+    let uid: Option<u64> = .None
+    let gid: Option<u64> = .None
+    let vm_size: Option<u64> = .None
+    let vm_rss: Option<u64> = .None
+
+    let start: u64 = 0
+    let line_number: u64 = 1
+    let i: u64 = 0
+    while i <= data.len() {
+        let at_end = i == data.len()
+        if at_end || data[i] == '\n' {
+            let line_end = if i > start && data[i - 1] == '\r' { i - 1 } else { i }
+            if line_end > start {
+                let line = data[start..line_end]
+                let Some(colon) = find_byte(line, ':') else {
+                    fail proc_fail_at(source, line_number, "expected 'Key: value'")
+                }
+                let key = line[0..colon]
+                let value = line[colon + 1..]
+                if bytes_eq_text(key, "Uid") || bytes_eq_text(key, "Gid") {
+                    let tokens = byte_ranges(value)
+                    if tokens.len() == 0 {
+                        let field: str = if bytes_eq_text(key, "Uid") { "Uid" } else { "Gid" }
+                        fail proc_fail_at(source, line_number, "missing value for $field")
+                    }
+                    let first = tokens[0]
+                    let Some(parsed) = parse_decimal(value[first.0..first.1]) else {
+                        let field: str = if bytes_eq_text(key, "Uid") { "Uid" } else { "Gid" }
+                        fail proc_fail_at(source, line_number, "invalid number for $field")
+                    }
+                    if bytes_eq_text(key, "Uid") {
+                        uid = .Some(parsed)
+                    } else {
+                        gid = .Some(parsed)
+                    }
+                } else if bytes_eq_text(key, "VmSize") {
+                    vm_size = .Some(parse_status_kb(value, source, line_number, "VmSize")?)
+                } else if bytes_eq_text(key, "VmRSS") {
+                    vm_rss = .Some(parse_status_kb(value, source, line_number, "VmRSS")?)
+                }
+            }
+            if at_end {
+                break
+            }
+            start = i + 1
+            line_number += 1
+        }
+        i += 1
+    }
+
+    let Some(uid_value) = uid else {
+        fail proc_fail_at(source, 0, "missing Uid field")
+    }
+    let Some(gid_value) = gid else {
+        fail proc_fail_at(source, 0, "missing Gid field")
+    }
+    ProcessStatus {
+        uid: uid_value,
+        gid: gid_value,
+        vm_size_bytes: vm_size ?? 0,
+        vm_rss_bytes: vm_rss ?? 0,
+    }
+}
+
+/// Convert NUL-separated argv bytes into a single printable line. NULs separate
+/// non-empty arguments; control and non-ASCII bytes are backslash escaped.
+pub fn display_command_line(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let pending_space = false
+    for b in raw {
+        if b == 0 {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(' ')
+                pending_space = false
+            }
+            started = true
+            if b == '\\' {
+                out.push_str("\\\\")
+            } else if b >= ' ' && b < 127 {
+                out.push_byte(b)
+            } else {
+                out.push_str("\\x")
+                out.push_byte(PROC_HEX_DIGITS[(b >> 4).to_u64()])
+                out.push_byte(PROC_HEX_DIGITS[(b & 15).to_u64()])
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn process_read_required(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ProcessError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail proc_fail_at(path, 0, "cannot read $path: $kind"),
+    }
+}
+
+priv fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ProcessError } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail proc_fail_at(path, 0, "cannot read $path: $kind")
+            }
+        }
+    }
+}
+
+priv fn read_link_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_link(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn count_fds(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let path = "/proc/$pid/fd"
+    try {
+        let entries = std.sys.Fs.list(path)?
+        .Some(entries.len())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn collect_summary(pid: u64) -> Option<ProcessSummary> needs { std.sys.Fs } fails { ProcessError } {
+    let stat_path = "/proc/$pid/stat"
+    let Some(stat_bytes) = read_if_present(stat_path)? else {
+        return .None
+    }
+    let status_path = "/proc/$pid/status"
+    let Some(status_bytes) = read_if_present(status_path)? else {
+        return .None
+    }
+    let stat = parse_process_stat(stat_bytes, stat_path)?
+    if stat.pid != pid {
+        fail proc_fail_at(stat_path, 1, "process id ${stat.pid} does not match directory entry $pid")
+    }
+    let status = parse_process_status(status_bytes, status_path)?
+    .Some(ProcessSummary {
+        pid: stat.pid,
+        ppid: stat.ppid,
+        state: stat.state,
+        name: stat.name,
+        rss_bytes: status.vm_rss_bytes,
+    })
+}
+
+/// List all readable processes under `/proc`, skipping entries that exit during
+/// the scan and reporting malformed or unreadable process records as warnings.
+pub fn read_processes() -> ProcessReport needs { std.sys.Fs } fails { ProcessError } {
+    let entries = try {
+        std.sys.Fs.list(PROC_ROOT)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail proc_fail_at(PROC_ROOT, 0, "cannot list $PROC_ROOT: $kind"),
+    }
+    let pids: Vec<u64> = []
+    for entry in entries {
+        if parse_pid_name(entry.name) is .Some(pid) {
+            pids.push(pid)
+        }
+    }
+    pids.sort()
+
+    let processes: Vec<ProcessSummary> = []
+    let warnings: Vec<str> = []
+    for pid in pids {
+        let collected: Option<ProcessSummary> = try {
+            collect_summary(pid)?
+        } catch {
+            e => {
+                warnings.push("pid $pid: ${e.message}")
+                .None
+            }
+        }
+        if collected is .Some(summary) {
+            processes.push(summary)
+        }
+    }
+    ProcessReport { processes, warnings }
+}
+
+/// Read one process from `/proc`. Stat, status, and cmdline are required; `exe`,
+/// `cwd`, and the open-descriptor count are shown when the kernel allows them.
+pub fn read_process_detail(pid: u64) -> ProcessDetail needs { std.sys.Fs } fails { ProcessError } {
+    let stat_path = "/proc/$pid/stat"
+    let stat_data = process_read_required(stat_path)?
+    let stat = parse_process_stat(stat_data, stat_path)?
+    if stat.pid != pid {
+        fail proc_fail_at(stat_path, 1, "process id ${stat.pid} does not match requested path $pid")
+    }
+    let status_path = "/proc/$pid/status"
+    let status_data = process_read_required(status_path)?
+    let status = parse_process_status(status_data, status_path)?
+    let cmdline_path = "/proc/$pid/cmdline"
+    let command_line = process_read_required(cmdline_path)?
+    let exe = read_link_optional("/proc/$pid/exe")
+    let cwd = read_link_optional("/proc/$pid/cwd")
+    let open_fds = count_fds(pid)
+    ProcessDetail {
+        pid: stat.pid,
+        ppid: stat.ppid,
+        state: stat.state,
+        name: stat.name,
+        threads: stat.threads,
+        uid: status.uid,
+        gid: status.gid,
+        vm_size_bytes: status.vm_size_bytes,
+        vm_rss_bytes: status.vm_rss_bytes,
+        command_line,
+        exe,
+        cwd,
+        open_fds,
+    }
+}
+
+/// Sort and optionally limit a report. Warnings are preserved unchanged.
+pub fn arrange_processes(move report: ProcessReport, sort: ProcessSort, limit: Option<u64>) -> ProcessReport {
+    let ProcessReport { processes, warnings } = report
+    match sort {
+        ProcessSort.Pid => processes.sort_by(|a: ProcessSummary, b: ProcessSummary| -> std.Ordering {
+            a.pid.cmp(b.pid)
+        }),
+        ProcessSort.Rss => processes.sort_by(|a: ProcessSummary, b: ProcessSummary| -> std.Ordering {
+            b.rss_bytes.cmp(a.rss_bytes).then(a.pid.cmp(b.pid))
+        }),
+        ProcessSort.Name => processes.sort_by(|a: ProcessSummary, b: ProcessSummary| -> std.Ordering {
+            a.name.cmp(b.name).then(a.pid.cmp(b.pid))
+        }),
+    }
+    let selected: Vec<ProcessSummary> = []
+    let max: u64 = limit ?? std.u64.MAX
+    for item in move processes {
+        if selected.len() >= max {
+            break
+        }
+        selected.push(move item)
+    }
+    ProcessReport { processes: selected, warnings }
+}
+
+priv fn state_text(state: u8) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(state)
+    buf.to_str() ?? "?"
+}
+
+priv fn path_text(path: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(path)
+    display_bytes(bytes)
+}
+
+/// Stable, aligned process table.
+pub fn render_processes(report: ProcessReport) -> str {
+    if report.processes.len() == 0 {
+        return "No processes to display.\n"
+    }
+    let headers: [str; 5] = ["PID", "PPID", "STATE", "RSS", "COMMAND"]
+    let widths: [u64; 5] = [3, 4, 5, 3, 7]
+    for process in report.processes {
+        widths[0] = std.num.max(widths[0], "${process.pid}".len())
+        widths[1] = std.num.max(widths[1], "${process.ppid}".len())
+        widths[3] = std.num.max(widths[3], human_bytes(process.rss_bytes).len())
+        widths[4] = std.num.max(widths[4], process.name.len())
+    }
+    let out: str = ""
+    out.push(pad_left(headers[0], widths[0]))
+    out.push("  ")
+    out.push(pad_left(headers[1], widths[1]))
+    out.push("  ")
+    out.push(pad_right(headers[2], widths[2]))
+    out.push("  ")
+    out.push(pad_left(headers[3], widths[3]))
+    out.push("  ")
+    out.push(headers[4])
+    out.push("\n")
+    for process in report.processes {
+        out.push(pad_left("${process.pid}", widths[0]))
+        out.push("  ")
+        out.push(pad_left("${process.ppid}", widths[1]))
+        out.push("  ")
+        out.push(pad_right(state_text(process.state), widths[2]))
+        out.push("  ")
+        out.push(pad_left(human_bytes(process.rss_bytes), widths[3]))
+        out.push("  ")
+        out.push(process.name)
+        out.push("\n")
+    }
+    out
+}
+
+/// Stable, labelled detail view for one process.
+pub fn render_process(detail: ProcessDetail) -> str {
+    let out: str = ""
+    out.push("PID      ${detail.pid}\n")
+    out.push("Name     ${detail.name}\n")
+    out.push("State    ${state_text(detail.state)}\n")
+    out.push("PPID     ${detail.ppid}\n")
+    out.push("Threads  ${detail.threads}\n")
+    out.push("UID      ${detail.uid}\n")
+    out.push("GID      ${detail.gid}\n")
+    out.push("VM size  ${human_bytes(detail.vm_size_bytes)}\n")
+    out.push("RSS      ${human_bytes(detail.vm_rss_bytes)}\n")
+    let command = display_command_line(detail.command_line)
+    if command.is_empty() {
+        out.push("Command  [${detail.name}]\n")
+    } else {
+        out.push("Command  $command\n")
+    }
+    if detail.exe is .Some(exe) {
+        out.push("Exe      ${path_text(exe)}\n")
+    } else {
+        out.push("Exe      unavailable\n")
+    }
+    if detail.cwd is .Some(cwd) {
+        out.push("CWD      ${path_text(cwd)}\n")
+    } else {
+        out.push("CWD      unavailable\n")
+    }
+    if detail.open_fds is .Some(count) {
+        out.push("FDs      $count\n")
+    } else {
+        out.push("FDs      unavailable\n")
+    }
+    out
+}

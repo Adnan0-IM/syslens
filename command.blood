@@ -2,7 +2,7 @@
 namespace syslens
 
 @derive(cli.Command, Copy)
-@cli.Command(name: "syslens", about: "Inspect CPU, memory, and filesystem usage on Linux", version: "0.1.0")
+@cli.Command(name: "syslens", about: "Inspect CPU, memory, processes, and filesystem usage on Linux", version: "0.1.0")
 pub enum Command {
     @cli.Command(help: "Report CPU utilization sampled over an interval")
     Cpu {
@@ -13,6 +13,18 @@ pub enum Command {
     Memory,
     @cli.Command(help: "Report mounted filesystem capacity")
     Disk,
+    @cli.Command(help: "List running processes")
+    Processes {
+        @cli.Command(long: "sort", help: "Sort by pid, rss, or name", default: "pid")
+        sort: ProcessSort,
+        @cli.Command(long: "limit", help: "Show at most this many processes")
+        limit: Option<u64>,
+    },
+    @cli.Command(help: "Show details for one process")
+    Process {
+        @cli.Command(positional: true, help: "Process ID to inspect")
+        pid: u64,
+    },
 }
 
 pub const VERSION: str = "syslens 0.1.0"
@@ -25,6 +37,8 @@ pub fn run_command(cmd: Command) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         Command.Cpu { sample_ms } => run_cpu_command(sample_ms),
         Command.Memory => run_memory_command(),
         Command.Disk => run_disk_command(),
+        Command.Processes { sort, limit } => run_processes_command(sort, limit),
+        Command.Process { pid } => run_process_command(pid),
     }
 }
 
@@ -88,4 +102,40 @@ priv fn run_disk_command() -> u8 needs { std.sys.Stdio, std.sys.Fs, StatvfsSys }
         report_warning(warning)
     }
     emit_report(render_disk(report))
+}
+
+priv fn run_processes_command(sort: ProcessSort, limit: Option<u64>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if limit is .Some(0) {
+        report_error("--limit must be at least 1")
+        return 1
+    }
+    let report = try {
+        read_processes()?
+    } catch {
+        e => {
+            report_error(e.detail())
+            return 1
+        }
+    }
+    let report = arrange_processes(move report, sort, limit)
+    for i in 0..report.warnings.len() {
+        report_warning(report.warnings[i].clone())
+    }
+    emit_report(render_processes(report))
+}
+
+priv fn run_process_command(pid: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if pid == 0 {
+        report_error("process id must be positive")
+        return 1
+    }
+    let detail = try {
+        read_process_detail(pid)?
+    } catch {
+        e => {
+            report_error(e.detail())
+            return 1
+        }
+    }
+    emit_report(render_process(detail))
 }

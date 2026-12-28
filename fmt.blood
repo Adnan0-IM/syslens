@@ -55,3 +55,24 @@ pub fn human_bytes(n: u64) -> str {
     let frac = tenths % 10
     "$whole.$frac ${units[idx]}"
 }
+
+/// Pad `text` with trailing spaces to `width` bytes (never truncates).
+pub fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+/// Pad `text` with leading spaces to `width` bytes (never truncates).
+pub fn pad_left(text: str, width: u64) -> str {
+    let out: str = ""
+    if text.len() < width {
+        for _ in 0..(width - text.len()) {
+            out.push(" ")
+        }
+    }
+    out.push(text)
+    out
+}
