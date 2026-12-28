@@ -27,6 +27,36 @@ The release binary is written to `./syslens`. Run the end-to-end smoke test with
 
 The smoke test needs `python3` to validate JSON output; the SysLens binary itself does not.
 
+## Releases
+
+GitHub Actions runs `blood check`, `blood lint`, `blood test`, a release build, and the smoke test on every push and pull request. A tag matching `v*` runs the same checks and publishes:
+
+- `syslens-v<version>-linux-x86_64.tar.gz`
+- `syslens-v<version>-linux-x86_64.tar.gz.sha256`
+
+Release binaries are built on Ubuntu 24.04, so they target Linux x86-64 systems with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, or current Fedora/Arch).
+
+To publish a release:
+
+1. Update the version in `package.blood` and `command.blood`.
+2. Commit the change.
+3. Tag and push:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Install from a release archive:
+
+```sh
+curl -LO https://github.com/Adnan0-IM/syslens/releases/download/v0.1.0/syslens-v0.1.0-linux-x86_64.tar.gz
+curl -LO https://github.com/Adnan0-IM/syslens/releases/download/v0.1.0/syslens-v0.1.0-linux-x86_64.tar.gz.sha256
+sha256sum -c syslens-v0.1.0-linux-x86_64.tar.gz.sha256
+tar -xzf syslens-v0.1.0-linux-x86_64.tar.gz
+sudo install -m 0755 syslens-v0.1.0-linux-x86_64/syslens /usr/local/bin/syslens
+```
+
 ## Commands
 
 ```text
