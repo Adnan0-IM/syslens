@@ -34,7 +34,7 @@ GitHub Actions runs `blood check`, `blood lint`, `blood test`, a release build, 
 - `syslens-v<version>-linux-x86_64.tar.gz`
 - `syslens-v<version>-linux-x86_64.tar.gz.sha256`
 
-Release binaries are built on Ubuntu 24.04, so they target Linux x86-64 systems with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, or current Fedora/Arch).
+Release binaries are built on Ubuntu 24.04. The v0.1.0 build requires glibc 2.34 or newer, so it runs on systems such as Ubuntu 22.04+, Debian 12+, and current Fedora/Arch.
 
 To publish a release:
 
