@@ -34,7 +34,7 @@ priv struct JsonCpuReport {
     warnings: Vec<str>
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 priv struct JsonMemoryReport {
     total_bytes: u64
     available_bytes: u64
@@ -42,6 +42,7 @@ priv struct JsonMemoryReport {
     swap_total_bytes: u64
     swap_used_bytes: u64
     available_estimated: bool
+    warnings: Vec<str>
 }
 
 @derive(std.Json)
@@ -174,6 +175,7 @@ pub fn render_memory_json(info: MemoryInfo) -> str {
         swap_total_bytes,
         swap_used_bytes,
         available_estimated,
+        warnings: [],
     })
 }
 

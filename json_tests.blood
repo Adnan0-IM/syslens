@@ -84,7 +84,7 @@ test "JSON memory report includes totals, swap, and estimation flag" {
         available_estimated: true,
     }
     let expected = "{\"total_bytes\":8589934592,\"available_bytes\":4294967296,\"used_bytes\":4294967296,"
-    expected.push("\"swap_total_bytes\":1073741824,\"swap_used_bytes\":536870912,\"available_estimated\":true}\n")
+    expected.push("\"swap_total_bytes\":1073741824,\"swap_used_bytes\":536870912,\"available_estimated\":true,\"warnings\":[]}\n")
     assert render_memory_json(info) == expected
 }
 
@@ -182,4 +182,104 @@ test "JSON process detail includes optional fields and null when unavailable" {
     assert parsed.get("open_fds")? is std.json.Value.Null
     assert parsed.get("command_line")? == std.json.Value.Str { value: "" }
     assert parsed.get("started_at")? == std.json.Value.Str { value: "1970-01-01T00:00:00Z" }
+}
+
+test "JSON reports escape control characters and quotes while preserving text" {
+    let raw = "/mnt/a\tb\n\"q\"\\z"
+    let entries: Vec<DiskEntry> = [
+        DiskEntry {
+            mount_point: std.bytes.of_str(raw),
+            fs_type: jt_bytes("ext4"),
+            source: jt_bytes("/dev/sda1"),
+            usage: FsUsage { total_bytes: 100, used_bytes: 25, available_bytes: 75 },
+        },
+    ]
+    let out = render_disk_json(DiskReport { entries, warnings: [] })
+    assert out.lines().len() == 1
+    let parsed = std.json.Value.parse(out)?
+    assert parsed.get("filesystems")?.at(0)?.get("mount_point")? == std.json.Value.Str { value: raw.clone() }
+
+    let process = ProcessSummary {
+        pid: 8,
+        ppid: 1,
+        state: 'S',
+        name: raw.clone(),
+        uid: 1000,
+        rss_bytes: 1024,
+        cpu_pm: 0,
+        elapsed_secs: 1,
+        started_epoch_secs: 0,
+    }
+    let report = ProcessReport { processes: [process], warnings: [] }
+    let listed = render_processes_json(move report, 50)
+    assert listed.lines().len() == 1
+    let parsed_list = std.json.Value.parse(listed)?
+    assert parsed_list.get("processes")?.at(0)?.get("name")? == std.json.Value.Str { value: raw.clone() }
+}
+
+test "JSON reports preserve extreme 64-bit counters and clamped timestamps" {
+    let max = std.u64.MAX
+    let memory = MemoryInfo {
+        total_bytes: max,
+        available_bytes: max,
+        used_bytes: max,
+        swap_total_bytes: max,
+        swap_used_bytes: max,
+        available_estimated: false,
+    }
+    let mem = std.json.Value.parse(render_memory_json(memory))?
+    assert (mem.get("total_bytes")?.as_u64() ?? 0) == max
+    assert (mem.get("available_bytes")?.as_u64() ?? 0) == max
+    assert (mem.get("used_bytes")?.as_u64() ?? 0) == max
+    assert (mem.get("swap_total_bytes")?.as_u64() ?? 0) == max
+    assert (mem.get("swap_used_bytes")?.as_u64() ?? 0) == max
+    assert mem.get("warnings")?.len() == 0
+
+    let entries: Vec<DiskEntry> = [
+        DiskEntry {
+            mount_point: jt_bytes("/"),
+            fs_type: jt_bytes("ext4"),
+            source: jt_bytes("/dev/sda1"),
+            usage: FsUsage { total_bytes: max, used_bytes: max, available_bytes: 0 },
+        },
+    ]
+    let disk = std.json.Value.parse(render_disk_json(DiskReport { entries, warnings: [] }))?
+    let fs = disk.get("filesystems")?.at(0)?
+    assert (fs.get("total_bytes")?.as_u64() ?? 0) == max
+    assert (fs.get("used_bytes")?.as_u64() ?? 0) == max
+    assert (fs.get("available_bytes")?.as_u64() ?? 0) == 0
+    assert (fs.get("used_percent")?.as_f64() ?? -1.0) == 100.0
+
+    let process = ProcessSummary {
+        pid: max,
+        ppid: max,
+        uid: max,
+        state: 'R',
+        name: "max",
+        rss_bytes: max,
+        cpu_pm: max,
+        elapsed_secs: max,
+        started_epoch_secs: max,
+    }
+    let report = ProcessReport { processes: [process], warnings: [] }
+    let listed = std.json.Value.parse(render_processes_json(move report, max))?
+    let row = listed.get("processes")?.at(0)?
+    assert (row.get("pid")?.as_u64() ?? 0) == max
+    assert (row.get("ppid")?.as_u64() ?? 0) == max
+    assert (row.get("uid")?.as_u64() ?? 0) == max
+    assert (row.get("rss_bytes")?.as_u64() ?? 0) == max
+    assert (row.get("elapsed_seconds")?.as_u64() ?? 0) == max
+    assert row.get("cpu_percent")?.is_number()
+    assert row.get("started_at")? == std.json.Value.Str { value: "2262-04-11T23:47:16Z" }
+}
+
+test "JSON reports preserve warnings when there are no rows" {
+    let disk = std.json.Value.parse(render_disk_json(DiskReport { entries: [], warnings: ["disk warning"] }))?
+    assert disk.get("filesystems")?.len() == 0
+    assert disk.get("warnings")?.at(0)? == std.json.Value.Str { value: "disk warning" }
+
+    let report = ProcessReport { processes: [], warnings: ["process warning"] }
+    let listed = std.json.Value.parse(render_processes_json(move report, 50))?
+    assert listed.get("processes")?.len() == 0
+    assert listed.get("warnings")?.at(0)? == std.json.Value.Str { value: "process warning" }
 }

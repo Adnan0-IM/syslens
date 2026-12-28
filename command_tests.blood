@@ -550,7 +550,7 @@ test "memory command emits JSON" {
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
         let expected = "{\"total_bytes\":1073741824,\"available_bytes\":536870912,\"used_bytes\":536870912,"
-        expected.push("\"swap_total_bytes\":0,\"swap_used_bytes\":0,\"available_estimated\":false}\n")
+        expected.push("\"swap_total_bytes\":0,\"swap_used_bytes\":0,\"available_estimated\":false,\"warnings\":[]}\n")
         assert out == expected
     }
 }
