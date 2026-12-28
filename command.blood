@@ -1,7 +1,7 @@
 /// Command-line shape and command execution for SysLens.
 namespace syslens
 
-@derive(cli.Command, Copy)
+@derive(cli.Command)
 @cli.Command(name: "syslens", about: "Inspect CPU, memory, processes, and filesystem usage on Linux", version: "0.1.0")
 pub enum Command {
     @cli.Command(help: "Report CPU utilization sampled over an interval")
@@ -15,15 +15,25 @@ pub enum Command {
     Disk,
     @cli.Command(help: "List running processes")
     Processes {
-        @cli.Command(long: "sort", help: "Sort by pid, rss, or name", default: "pid")
+        @cli.Command(long: "sort", help: "Sort by pid, rss, name, or cpu", default: "pid")
         sort: ProcessSort,
         @cli.Command(long: "limit", help: "Show at most this many processes")
         limit: Option<u64>,
+        @cli.Command(long: "sample-ms", help: "Sampling interval in milliseconds (50-60000)", default: "250")
+        sample_ms: u64,
+        @cli.Command(long: "state", help: "Filter by single-character process state")
+        state: Option<str>,
+        @cli.Command(long: "user", help: "Filter by numeric user ID")
+        user: Option<u64>,
+        @cli.Command(long: "name", help: "Filter by exact process name")
+        name: Option<str>,
     },
     @cli.Command(help: "Show details for one process")
     Process {
         @cli.Command(positional: true, help: "Process ID to inspect")
         pid: u64,
+        @cli.Command(long: "sample-ms", help: "Sampling interval in milliseconds (50-60000)", default: "250")
+        sample_ms: u64,
     },
 }
 
@@ -37,8 +47,10 @@ pub fn run_command(cmd: Command) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         Command.Cpu { sample_ms } => run_cpu_command(sample_ms),
         Command.Memory => run_memory_command(),
         Command.Disk => run_disk_command(),
-        Command.Processes { sort, limit } => run_processes_command(sort, limit),
-        Command.Process { pid } => run_process_command(pid),
+        Command.Processes { sort, limit, sample_ms, state, user, name } => {
+            run_processes_command(sort, limit, sample_ms, state, user, name)
+        },
+        Command.Process { pid, sample_ms } => run_process_command(pid, sample_ms),
     }
 }
 
@@ -104,19 +116,35 @@ priv fn run_disk_command() -> u8 needs { std.sys.Stdio, std.sys.Fs, StatvfsSys }
     emit_report(render_disk(report))
 }
 
-priv fn run_processes_command(sort: ProcessSort, limit: Option<u64>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn run_processes_command(
+    sort: ProcessSort,
+    limit: Option<u64>,
+    sample_ms: u64,
+    state: Option<str>,
+    user: Option<u64>,
+    name: Option<str>,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if limit is .Some(0) {
         report_error("--limit must be at least 1")
         return 1
     }
+    let filter = try {
+        process_filter(state, user, name)?
+    } catch {
+        e => {
+            report_error(e.message)
+            return 1
+        }
+    }
     let report = try {
-        read_processes()?
+        read_processes(sample_ms)?
     } catch {
         e => {
             report_error(e.detail())
             return 1
         }
     }
+    let report = filter_processes(move report, filter)
     let report = arrange_processes(move report, sort, limit)
     for i in 0..report.warnings.len() {
         report_warning(report.warnings[i].clone())
@@ -124,13 +152,13 @@ priv fn run_processes_command(sort: ProcessSort, limit: Option<u64>) -> u8 needs
     emit_report(render_processes(report))
 }
 
-priv fn run_process_command(pid: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn run_process_command(pid: u64, sample_ms: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if pid == 0 {
         report_error("process id must be positive")
         return 1
     }
     let detail = try {
-        read_process_detail(pid)?
+        read_process_detail(pid, sample_ms)?
     } catch {
         e => {
             report_error(e.detail())

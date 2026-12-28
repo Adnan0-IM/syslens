@@ -1,8 +1,16 @@
-/// Linux `/proc/[0-9]*` process reading, parsing, sorting, and rendering.
+/// Linux `/proc/[0-9]*` process reading, parsing, sampling, filtering, sorting,
+/// and rendering.
 namespace syslens
 
 const PROC_ROOT: str = "/proc"
+const UPTIME_PATH: str = "/proc/uptime"
 const PROC_HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// Linux exposes `/proc/<pid>/stat` CPU times and start time in clock ticks at
+/// the userspace ABI rate, which is fixed at 100 Hz on Linux.
+const PROC_USER_HZ: u64 = 100
+/// `delta_ticks * 1_000_000_000 * 1000 / (PROC_USER_HZ * elapsed_ns)`.
+const CPU_PM_SCALE: u64 = 10_000_000_000
 
 @derive(cli.Value, Copy, Eq)
 pub enum ProcessSort {
@@ -12,6 +20,8 @@ pub enum ProcessSort {
     Rss,
     @cli.Value(name: "name")
     Name,
+    @cli.Value(name: "cpu")
+    Cpu,
 }
 
 @derive(Eq)
@@ -21,6 +31,8 @@ pub struct ProcessStat {
     pub state: u8
     pub name: str
     pub threads: u64
+    pub cpu_ticks: u64
+    pub start_ticks: u64
 }
 
 @derive(Copy, Eq)
@@ -37,7 +49,20 @@ pub struct ProcessSummary {
     pub ppid: u64
     pub state: u8
     pub name: str
+    pub uid: u64
     pub rss_bytes: u64
+    /// CPU utilization over the sample interval, as tenths of a percent.
+    pub cpu_pm: u64
+    pub elapsed_secs: u64
+    /// Process start time as whole seconds since the Unix epoch.
+    pub started_epoch_secs: u64
+}
+
+@derive(Eq)
+pub struct ProcessFilter {
+    pub state: Option<u8>
+    pub user: Option<u64>
+    pub name: Option<str>
 }
 
 @derive(Eq)
@@ -61,6 +86,11 @@ pub struct ProcessDetail {
     pub exe: Option<str>
     pub cwd: Option<str>
     pub open_fds: Option<u64>
+    /// CPU utilization over the sample interval, as tenths of a percent.
+    pub cpu_pm: u64
+    pub elapsed_secs: u64
+    /// Process start time as whole seconds since the Unix epoch.
+    pub started_epoch_secs: u64
 }
 
 @derive(Eq)
@@ -77,6 +107,27 @@ pub fn ProcessError.detail(e: ProcessError) -> str {
     } else {
         "${e.message} (${e.source})"
     }
+}
+
+@derive(Copy, Eq)
+priv struct CpuMark {
+    pid: u64
+    start_ticks: u64
+    cpu_ticks: u64
+}
+
+@derive(Eq)
+priv struct CollectedProcess {
+    pid: u64
+    ppid: u64
+    state: u8
+    name: str
+    uid: u64
+    rss_bytes: u64
+    cpu_ticks: u64
+    start_ticks: u64
+    elapsed_secs: u64
+    started_epoch_secs: u64
 }
 
 priv fn proc_fail_at(source: str, line: u64, message: str) -> ProcessError {
@@ -188,8 +239,8 @@ pub fn parse_process_stat(data: [u8], source: str) -> ProcessStat fails { Proces
     }
     let tail = data[close + 2..]
     let tokens = byte_ranges(tail)
-    if tokens.len() < 18 {
-        fail proc_fail_at(source, 1, "expected at least 18 fields after process name")
+    if tokens.len() < 20 {
+        fail proc_fail_at(source, 1, "expected at least 20 fields after process name")
     }
     let state_range = tokens[0]
     if state_range.1 - state_range.0 != 1 {
@@ -203,11 +254,33 @@ pub fn parse_process_stat(data: [u8], source: str) -> ProcessStat fails { Proces
     let Some(ppid) = parse_decimal(tail[ppid_range.0..ppid_range.1]) else {
         fail proc_fail_at(source, 1, "invalid parent process id")
     }
+    let utime_range = tokens[11]
+    let Some(utime) = parse_decimal(tail[utime_range.0..utime_range.1]) else {
+        fail proc_fail_at(source, 1, "invalid user CPU time")
+    }
+    let stime_range = tokens[12]
+    let Some(stime) = parse_decimal(tail[stime_range.0..stime_range.1]) else {
+        fail proc_fail_at(source, 1, "invalid system CPU time")
+    }
+    let cpu_ticks: u64 = try {
+        std.u64.checked_add(utime, stime)?
+    } catch {
+        std.Overflow {} => fail proc_fail_at(source, 1, "process CPU time overflows"),
+    }
     let threads_range = tokens[17]
     let Some(threads) = parse_decimal(tail[threads_range.0..threads_range.1]) else {
         fail proc_fail_at(source, 1, "invalid thread count")
     }
-    ProcessStat { pid, ppid, state, name, threads }
+    let start_range = tokens[19]
+    let Some(start_ticks) = parse_decimal(tail[start_range.0..start_range.1]) else {
+        fail proc_fail_at(source, 1, "invalid process start time")
+    }
+    try {
+        let _ = std.u64.checked_mul(start_ticks, 10)?
+    } catch {
+        std.Overflow {} => fail proc_fail_at(source, 1, "process start time is too large"),
+    }
+    ProcessStat { pid, ppid, state, name, threads, cpu_ticks, start_ticks }
 }
 
 priv fn bytes_eq_text(data: [u8], text: str) -> bool {
@@ -311,6 +384,113 @@ pub fn parse_process_status(data: [u8], source: str) -> ProcessStatus fails { Pr
     }
 }
 
+/// Parse the first field of `/proc/uptime` into milliseconds. Extra fractional
+/// digits are validated and truncated to whole milliseconds.
+pub fn parse_uptime_ms(text: str) -> u64 fails { ProcessError } {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        fail proc_fail_at(UPTIME_PATH, 0, "empty uptime file")
+    }
+    let tokens = lines[0].split_whitespace()
+    if tokens.len() == 0 {
+        fail proc_fail_at(UPTIME_PATH, 1, "expected uptime seconds")
+    }
+    let token = tokens[0]
+    if token.is_empty() {
+        fail proc_fail_at(UPTIME_PATH, 1, "expected uptime seconds")
+    }
+    let dot_pos: u64 = token.len()
+    let seen_dot = false
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b == '.' {
+            if seen_dot {
+                fail proc_fail_at(UPTIME_PATH, 1, "invalid uptime seconds '${token}'")
+            }
+            seen_dot = true
+            dot_pos = i
+        } else if b < '0' || b > '9' {
+            fail proc_fail_at(UPTIME_PATH, 1, "invalid uptime seconds '${token}'")
+        }
+    }
+    if dot_pos == 0 || (seen_dot && dot_pos + 1 == token.len()) {
+        fail proc_fail_at(UPTIME_PATH, 1, "invalid uptime seconds '${token}'")
+    }
+    let whole: u64 = 0
+    for i in 0..dot_pos {
+        let digit: u64 = (token.byte(i) - '0').to_u64()
+        whole = try {
+            std.u64.checked_add(std.u64.checked_mul(whole, 10)?, digit)?
+        } catch {
+            std.Overflow {} => fail proc_fail_at(UPTIME_PATH, 1, "uptime value is too large"),
+        }
+    }
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    if seen_dot {
+        for i in (dot_pos + 1)..token.len() {
+            let digit: u64 = (token.byte(i) - '0').to_u64()
+            if frac_digits < 3 {
+                frac = frac * 10 + digit
+                frac_digits += 1
+            }
+        }
+    }
+    while frac_digits < 3 {
+        frac *= 10
+        frac_digits += 1
+    }
+    try {
+        std.u64.checked_add(std.u64.checked_mul(whole, 1000)?, frac)?
+    } catch {
+        std.Overflow {} => fail proc_fail_at(UPTIME_PATH, 1, "uptime value is too large"),
+    }
+}
+
+/// Compute process elapsed and start time from kernel ticks, uptime, and the
+/// current wall-clock time in nanoseconds since the Unix epoch.
+pub fn process_timing(start_ticks: u64, uptime_ms: u64, wall_ns: i64) -> (u64, u64) {
+    let start_ms: u64 = try {
+        std.u64.checked_mul(start_ticks, 10)?
+    } catch {
+        std.Overflow {} => std.u64.MAX,
+    }
+    let elapsed_secs = if uptime_ms > start_ms {
+        (uptime_ms - start_ms) / 1000
+    } else {
+        0
+    }
+    let wall_secs: i64 = std.i64.div_floor(wall_ns, 1_000_000_000)
+    let started_epoch_secs = if wall_secs > 0 && wall_secs.to_u64() >= elapsed_secs {
+        wall_secs.to_u64() - elapsed_secs
+    } else {
+        0
+    }
+    (elapsed_secs, started_epoch_secs)
+}
+
+/// Utilization between two CPU-tick readings for the same process incarnation.
+/// A changed start time means PID reuse and returns zero; a backwards counter
+/// returns `.None` so the caller can warn and skip the row.
+pub fn sample_cpu_pm(
+    prev_start_ticks: u64,
+    prev_cpu_ticks: u64,
+    next_start_ticks: u64,
+    next_cpu_ticks: u64,
+    elapsed_ns: u64,
+) -> Option<u64> {
+    if prev_start_ticks != next_start_ticks {
+        return .Some(0)
+    }
+    if next_cpu_ticks < prev_cpu_ticks {
+        return .None
+    }
+    if elapsed_ns == 0 {
+        return .Some(0)
+    }
+    .Some(ratio_rounded(next_cpu_ticks - prev_cpu_ticks, CPU_PM_SCALE, elapsed_ns))
+}
+
 /// Convert NUL-separated argv bytes into a single printable line. NULs separate
 /// non-empty arguments; control and non-ASCII bytes are backslash escaped.
 pub fn display_command_line(raw: [u8]) -> str {
@@ -360,7 +540,7 @@ priv fn read_if_present(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails
             } else {
                 fail proc_fail_at(path, 0, "cannot read $path: $kind")
             }
-        }
+        },
     }
 }
 
@@ -368,7 +548,7 @@ priv fn read_link_optional(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_link(path)?)
     } catch {
-        std.sys.IoError { .. } => .None
+        std.sys.IoError { .. } => .None,
     }
 }
 
@@ -378,11 +558,21 @@ priv fn count_fds(pid: u64) -> Option<u64> needs { std.sys.Fs } {
         let entries = std.sys.Fs.list(path)?
         .Some(entries.len())
     } catch {
-        std.sys.IoError { .. } => .None
+        std.sys.IoError { .. } => .None,
     }
 }
 
-priv fn collect_summary(pid: u64) -> Option<ProcessSummary> needs { std.sys.Fs } fails { ProcessError } {
+priv fn read_uptime_ms() -> u64 needs { std.sys.Fs } fails { ProcessError } {
+    let text = try {
+        std.sys.Fs.read_text(UPTIME_PATH)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail proc_fail_at(UPTIME_PATH, 0, "cannot read $UPTIME_PATH: $kind"),
+        std.Malformed { .. } => fail proc_fail_at(UPTIME_PATH, 0, "$UPTIME_PATH is not valid UTF-8"),
+    }
+    parse_uptime_ms(text)?
+}
+
+priv fn collect_process(pid: u64, uptime_ms: u64, wall_ns: i64) -> Option<CollectedProcess> needs { std.sys.Fs } fails { ProcessError } {
     let stat_path = "/proc/$pid/stat"
     let Some(stat_bytes) = read_if_present(stat_path)? else {
         return .None
@@ -396,18 +586,22 @@ priv fn collect_summary(pid: u64) -> Option<ProcessSummary> needs { std.sys.Fs }
         fail proc_fail_at(stat_path, 1, "process id ${stat.pid} does not match directory entry $pid")
     }
     let status = parse_process_status(status_bytes, status_path)?
-    .Some(ProcessSummary {
+    let (elapsed_secs, started_epoch_secs) = process_timing(stat.start_ticks, uptime_ms, wall_ns)
+    .Some(CollectedProcess {
         pid: stat.pid,
         ppid: stat.ppid,
         state: stat.state,
         name: stat.name,
+        uid: status.uid,
         rss_bytes: status.vm_rss_bytes,
+        cpu_ticks: stat.cpu_ticks,
+        start_ticks: stat.start_ticks,
+        elapsed_secs,
+        started_epoch_secs,
     })
 }
 
-/// List all readable processes under `/proc`, skipping entries that exit during
-/// the scan and reporting malformed or unreadable process records as warnings.
-pub fn read_processes() -> ProcessReport needs { std.sys.Fs } fails { ProcessError } {
+priv fn list_pids() -> Vec<u64> needs { std.sys.Fs } fails { ProcessError } {
     let entries = try {
         std.sys.Fs.list(PROC_ROOT)?
     } catch {
@@ -420,34 +614,162 @@ pub fn read_processes() -> ProcessReport needs { std.sys.Fs } fails { ProcessErr
         }
     }
     pids.sort()
+    pids
+}
 
+priv fn read_cpu_marks() -> Vec<CpuMark> needs { std.sys.Fs } fails { ProcessError } {
+    let pids = list_pids()?
+    let marks: Vec<CpuMark> = []
+    for pid in pids {
+        let stat_path = "/proc/$pid/stat"
+        let maybe: Option<Vec<u8>> = try {
+            read_if_present(stat_path)?
+        } catch {
+            ProcessError { .. } => .None,
+        }
+        if maybe is .Some(bytes) {
+            let parsed: Option<ProcessStat> = try {
+                .Some(parse_process_stat(bytes, stat_path)?)
+            } catch {
+                ProcessError { .. } => .None,
+            }
+            if parsed is .Some(stat) && stat.pid == pid {
+                marks.push(CpuMark {
+                    pid: stat.pid,
+                    start_ticks: stat.start_ticks,
+                    cpu_ticks: stat.cpu_ticks,
+                })
+            }
+        }
+    }
+    marks
+}
+
+priv fn read_process_snapshot(
+    marks: Vec<CpuMark>,
+    elapsed_ns: u64,
+    uptime_ms: u64,
+    wall_ns: i64,
+) -> ProcessReport needs { std.sys.Fs } fails { ProcessError } {
+    let pids = list_pids()?
     let processes: Vec<ProcessSummary> = []
     let warnings: Vec<str> = []
+    let mark_idx: u64 = 0
     for pid in pids {
-        let collected: Option<ProcessSummary> = try {
-            collect_summary(pid)?
+        while mark_idx < marks.len() && marks[mark_idx].pid < pid {
+            mark_idx += 1
+        }
+        let found_mark: Option<CpuMark> = .None
+        if mark_idx < marks.len() && marks[mark_idx].pid == pid {
+            found_mark = .Some(marks[mark_idx])
+            mark_idx += 1
+        }
+        let collected: Option<CollectedProcess> = try {
+            collect_process(pid, uptime_ms, wall_ns)?
         } catch {
             e => {
                 warnings.push("pid $pid: ${e.message}")
                 .None
-            }
+            },
         }
-        if collected is .Some(summary) {
-            processes.push(summary)
+        if collected is .Some(item) {
+            let CollectedProcess {
+                pid: collected_pid,
+                ppid,
+                state,
+                name,
+                uid,
+                rss_bytes,
+                cpu_ticks,
+                start_ticks,
+                elapsed_secs,
+                started_epoch_secs,
+            } = item
+            let sampled: Option<u64> = if found_mark is .Some(mark) && mark.pid == collected_pid {
+                sample_cpu_pm(mark.start_ticks, mark.cpu_ticks, start_ticks, cpu_ticks, elapsed_ns)
+            } else {
+                .Some(0)
+            }
+            if sampled is .Some(cpu_pm) {
+                processes.push(ProcessSummary {
+                    pid: collected_pid,
+                    ppid,
+                    state,
+                    name,
+                    uid,
+                    rss_bytes,
+                    cpu_pm,
+                    elapsed_secs,
+                    started_epoch_secs,
+                })
+            } else {
+                warnings.push("pid $collected_pid: CPU time went backwards during the sample interval")
+            }
         }
     }
     ProcessReport { processes, warnings }
 }
 
-/// Read one process from `/proc`. Stat, status, and cmdline are required; `exe`,
-/// `cwd`, and the open-descriptor count are shown when the kernel allows them.
-pub fn read_process_detail(pid: u64) -> ProcessDetail needs { std.sys.Fs } fails { ProcessError } {
-    let stat_path = "/proc/$pid/stat"
-    let stat_data = process_read_required(stat_path)?
-    let stat = parse_process_stat(stat_data, stat_path)?
-    if stat.pid != pid {
-        fail proc_fail_at(stat_path, 1, "process id ${stat.pid} does not match requested path $pid")
+/// Validate the one sampling parameter shared by the CLI and reader.
+pub fn check_process_interval(sample_ms: u64) -> u64 fails { ProcessError } {
+    try {
+        check_interval_ms(sample_ms)?
+    } catch {
+        e => fail ProcessError { source: e.source, line: e.line, message: e.message },
     }
+}
+
+/// Snapshot the process list twice `sample_ms` apart and compute per-process
+/// CPU utilization. Processes that exit during the interval are omitted;
+/// malformed or unreadable records become warnings and are skipped.
+pub fn read_processes(sample_ms: u64) -> ProcessReport needs { std.sys.Fs, std.sys.Clock } fails { ProcessError } {
+    let interval = check_process_interval(sample_ms)?
+    let t0 = std.sys.Clock.now()
+    let marks = read_cpu_marks()?
+    std.time.sleep(std.time.millis(interval.to_i64()))
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns: u64 = if t1 > t0 {
+        t1 - t0
+    } else {
+        interval * 1_000_000
+    }
+    let uptime_ms = read_uptime_ms()?
+    let wall_ns = std.sys.Clock.wall().ns
+    read_process_snapshot(marks, elapsed_ns, uptime_ms, wall_ns)?
+}
+
+/// Read and sample one process from `/proc`. Stat, status, and cmdline are
+/// required; `exe`, `cwd`, and the open-descriptor count are shown when the
+/// kernel allows them.
+pub fn read_process_detail(pid: u64, sample_ms: u64) -> ProcessDetail needs { std.sys.Fs, std.sys.Clock } fails { ProcessError } {
+    if pid == 0 {
+        fail proc_fail_at("--pid", 0, "process id must be positive")
+    }
+    let interval = check_process_interval(sample_ms)?
+    let stat_path = "/proc/$pid/stat"
+    let t0 = std.sys.Clock.now()
+    let before_data = process_read_required(stat_path)?
+    let before = parse_process_stat(before_data, stat_path)?
+    if before.pid != pid {
+        fail proc_fail_at(stat_path, 1, "process id ${before.pid} does not match requested path $pid")
+    }
+    std.time.sleep(std.time.millis(interval.to_i64()))
+    let t1 = std.sys.Clock.now()
+    let after_data = process_read_required(stat_path)?
+    let after = parse_process_stat(after_data, stat_path)?
+    if after.pid != pid {
+        fail proc_fail_at(stat_path, 1, "process id ${after.pid} does not match requested path $pid")
+    }
+    if after.start_ticks != before.start_ticks {
+        fail proc_fail_at(stat_path, 1, "process id $pid was replaced during the sample interval")
+    }
+    if after.cpu_ticks < before.cpu_ticks {
+        fail proc_fail_at(stat_path, 1, "process CPU time went backwards during the sample interval")
+    }
+    let measured_ns: u64 = if t1 > t0 { t1 - t0 } else { 0 }
+    let elapsed_ns: u64 = if measured_ns == 0 { interval * 1_000_000 } else { measured_ns }
+    let cpu_pm = ratio_rounded(after.cpu_ticks - before.cpu_ticks, CPU_PM_SCALE, elapsed_ns)
+
     let status_path = "/proc/$pid/status"
     let status_data = process_read_required(status_path)?
     let status = parse_process_status(status_data, status_path)?
@@ -456,12 +778,15 @@ pub fn read_process_detail(pid: u64) -> ProcessDetail needs { std.sys.Fs } fails
     let exe = read_link_optional("/proc/$pid/exe")
     let cwd = read_link_optional("/proc/$pid/cwd")
     let open_fds = count_fds(pid)
+    let uptime_ms = read_uptime_ms()?
+    let wall_ns = std.sys.Clock.wall().ns
+    let (elapsed_secs, started_epoch_secs) = process_timing(after.start_ticks, uptime_ms, wall_ns)
     ProcessDetail {
-        pid: stat.pid,
-        ppid: stat.ppid,
-        state: stat.state,
-        name: stat.name,
-        threads: stat.threads,
+        pid: after.pid,
+        ppid: after.ppid,
+        state: after.state,
+        name: after.name,
+        threads: after.threads,
         uid: status.uid,
         gid: status.gid,
         vm_size_bytes: status.vm_size_bytes,
@@ -470,7 +795,69 @@ pub fn read_process_detail(pid: u64) -> ProcessDetail needs { std.sys.Fs } fails
         exe,
         cwd,
         open_fds,
+        cpu_pm,
+        elapsed_secs,
+        started_epoch_secs,
     }
+}
+
+/// Validate and build a process filter from CLI values.
+pub fn process_filter(state: Option<str>, user: Option<u64>, name: Option<str>) -> ProcessFilter fails { ProcessError } {
+    let state_filter: Option<u8> = match state {
+        .Some(text) => {
+            if text.len() != 1 {
+                fail proc_fail_at("--state", 0, "--state must be a single printable character")
+            }
+            let value = text.byte(0)
+            if value < 0x21 || value > 0x7e {
+                fail proc_fail_at("--state", 0, "--state must be a single printable character")
+            }
+            .Some(value)
+        },
+        .None => .None,
+    }
+    let name_filter: Option<str> = match name {
+        .Some(text) => {
+            if text.is_empty() {
+                fail proc_fail_at("--name", 0, "--name must not be empty")
+            }
+            .Some(text.clone())
+        },
+        .None => .None,
+    }
+    ProcessFilter { state: state_filter, user, name: name_filter }
+}
+
+/// Apply optional state, numeric user ID, and exact process-name filters.
+/// Warnings are preserved unchanged.
+pub fn filter_processes(move report: ProcessReport, filter: ProcessFilter) -> ProcessReport {
+    let ProcessReport { processes, warnings } = report
+    let ProcessFilter { state: state_filter, user: user_filter, name: name_filter } = filter
+    let (has_name, wanted_name) = match name_filter {
+        .Some(text) => (true, text.clone()),
+        .None => (false, ""),
+    }
+    let selected: Vec<ProcessSummary> = []
+    for process in move processes {
+        let keep = true
+        if state_filter is .Some(state) {
+            if process.state != state {
+                keep = false
+            }
+        }
+        if user_filter is .Some(user) {
+            if process.uid != user {
+                keep = false
+            }
+        }
+        if has_name && process.name != wanted_name {
+            keep = false
+        }
+        if keep {
+            selected.push(move process)
+        }
+    }
+    ProcessReport { processes: selected, warnings }
 }
 
 /// Sort and optionally limit a report. Warnings are preserved unchanged.
@@ -485,6 +872,9 @@ pub fn arrange_processes(move report: ProcessReport, sort: ProcessSort, limit: O
         }),
         ProcessSort.Name => processes.sort_by(|a: ProcessSummary, b: ProcessSummary| -> std.Ordering {
             a.name.cmp(b.name).then(a.pid.cmp(b.pid))
+        }),
+        ProcessSort.Cpu => processes.sort_by(|a: ProcessSummary, b: ProcessSummary| -> std.Ordering {
+            b.cpu_pm.cmp(a.cpu_pm).then(a.pid.cmp(b.pid))
         }),
     }
     let selected: Vec<ProcessSummary> = []
@@ -509,38 +899,90 @@ priv fn path_text(path: str) -> str {
     display_bytes(bytes)
 }
 
+/// Compact duration such as `45s`, `2m03s`, `4h05m`, or `6d07h`.
+pub fn show_elapsed(seconds: u64) -> str {
+    if seconds < 60 {
+        return "${seconds}s"
+    }
+    if seconds < 3600 {
+        let minutes = seconds / 60
+        let secs = seconds % 60
+        if secs < 10 {
+            return "${minutes}m0${secs}s"
+        }
+        return "${minutes}m${secs}s"
+    }
+    if seconds < 86400 {
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        if minutes < 10 {
+            return "${hours}h0${minutes}m"
+        }
+        return "${hours}h${minutes}m"
+    }
+    let days = seconds / 86400
+    let hours = (seconds % 86400) / 3600
+    if hours < 10 {
+        return "${days}d0${hours}h"
+    }
+    "${days}d${hours}h"
+}
+
+/// Format whole epoch seconds as an RFC 3339 UTC instant.
+pub fn format_start_time(seconds: u64) -> str {
+    let max_secs = std.i64.MAX.to_u64() / 1_000_000_000
+    let clamped = std.num.min(seconds, max_secs)
+    let ns = (clamped * 1_000_000_000).to_i64()
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
 /// Stable, aligned process table.
 pub fn render_processes(report: ProcessReport) -> str {
     if report.processes.len() == 0 {
         return "No processes to display.\n"
     }
-    let headers: [str; 5] = ["PID", "PPID", "STATE", "RSS", "COMMAND"]
-    let widths: [u64; 5] = [3, 4, 5, 3, 7]
+    let headers: [str; 8] = ["PID", "PPID", "UID", "STATE", "CPU%", "RSS", "ELAPSED", "COMMAND"]
+    let widths: [u64; 8] = [3, 4, 3, 5, 4, 3, 7, 7]
     for process in report.processes {
         widths[0] = std.num.max(widths[0], "${process.pid}".len())
         widths[1] = std.num.max(widths[1], "${process.ppid}".len())
-        widths[3] = std.num.max(widths[3], human_bytes(process.rss_bytes).len())
-        widths[4] = std.num.max(widths[4], process.name.len())
+        widths[2] = std.num.max(widths[2], "${process.uid}".len())
+        widths[4] = std.num.max(widths[4], show_permille(process.cpu_pm).len())
+        widths[5] = std.num.max(widths[5], human_bytes(process.rss_bytes).len())
+        widths[6] = std.num.max(widths[6], show_elapsed(process.elapsed_secs).len())
+        widths[7] = std.num.max(widths[7], process.name.len())
     }
     let out: str = ""
     out.push(pad_left(headers[0], widths[0]))
     out.push("  ")
     out.push(pad_left(headers[1], widths[1]))
     out.push("  ")
-    out.push(pad_right(headers[2], widths[2]))
+    out.push(pad_left(headers[2], widths[2]))
     out.push("  ")
-    out.push(pad_left(headers[3], widths[3]))
+    out.push(pad_right(headers[3], widths[3]))
     out.push("  ")
-    out.push(headers[4])
+    out.push(pad_left(headers[4], widths[4]))
+    out.push("  ")
+    out.push(pad_left(headers[5], widths[5]))
+    out.push("  ")
+    out.push(pad_left(headers[6], widths[6]))
+    out.push("  ")
+    out.push(headers[7])
     out.push("\n")
     for process in report.processes {
         out.push(pad_left("${process.pid}", widths[0]))
         out.push("  ")
         out.push(pad_left("${process.ppid}", widths[1]))
         out.push("  ")
-        out.push(pad_right(state_text(process.state), widths[2]))
+        out.push(pad_left("${process.uid}", widths[2]))
         out.push("  ")
-        out.push(pad_left(human_bytes(process.rss_bytes), widths[3]))
+        out.push(pad_right(state_text(process.state), widths[3]))
+        out.push("  ")
+        out.push(pad_left(show_permille(process.cpu_pm), widths[4]))
+        out.push("  ")
+        out.push(pad_left(human_bytes(process.rss_bytes), widths[5]))
+        out.push("  ")
+        out.push(pad_left(show_elapsed(process.elapsed_secs), widths[6]))
         out.push("  ")
         out.push(process.name)
         out.push("\n")
@@ -558,6 +1000,9 @@ pub fn render_process(detail: ProcessDetail) -> str {
     out.push("Threads  ${detail.threads}\n")
     out.push("UID      ${detail.uid}\n")
     out.push("GID      ${detail.gid}\n")
+    out.push("CPU      ${show_permille(detail.cpu_pm)}\n")
+    out.push("Started  ${format_start_time(detail.started_epoch_secs)}\n")
+    out.push("Elapsed  ${show_elapsed(detail.elapsed_secs)}\n")
     out.push("VM size  ${human_bytes(detail.vm_size_bytes)}\n")
     out.push("RSS      ${human_bytes(detail.vm_rss_bytes)}\n")
     let command = display_command_line(detail.command_line)

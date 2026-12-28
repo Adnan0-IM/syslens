@@ -27,23 +27,46 @@ priv fn cpu_ms(cmd: Command) -> Option<u64> {
 
 priv fn process_pid_of(cmd: Command) -> Option<u64> {
     match cmd {
-        Command.Process { pid } => .Some(pid),
+        Command.Process { pid, .. } => .Some(pid),
         _ => .None,
     }
 }
 
-priv fn cmd_stat_line(pid: u64, name: str, ppid: u64) -> str {
-    "$pid ($name) S $ppid 1 1 1 0 -1 4194304 10 0 0 0 5 6 0 0 20 1 0 123456 1048576 256 0 0"
+priv fn cmd_processes(sort: ProcessSort, limit: Option<u64>) -> Command {
+    Command.Processes {
+        sort,
+        limit,
+        sample_ms: 250,
+        state: .None,
+        user: .None,
+        name: .None,
+    }
 }
 
-priv fn cmd_status_text(rss_kb: u64) -> str {
+priv fn cmd_process(pid: u64) -> Command {
+    Command.Process { pid, sample_ms: 250 }
+}
+
+priv fn cmd_stat_line_full(pid: u64, name: str, ppid: u64, state: str) -> str {
+    "$pid ($name) $state $ppid 1 1 0 -1 4194304 10 0 0 0 5 6 0 0 20 0 1 0 123456 1048576 256 0 0"
+}
+
+priv fn cmd_stat_line(pid: u64, name: str, ppid: u64) -> str {
+    cmd_stat_line_full(pid, name, ppid, "S")
+}
+
+priv fn cmd_status_text_uid(rss_kb: u64, uid: u64) -> str {
     let text = "Name:\tworker\n"
-    text.push("Uid:\t1000\t1000\t1000\t1000\n")
+    text.push("Uid:\t$uid\t$uid\t$uid\t$uid\n")
     text.push("Gid:\t1000\t1000\t1000\t1000\n")
     text.push("VmSize:\t4096 kB\n")
     text.push("VmRSS:\t$rss_kb kB\n")
     text.push("Threads:\t1\n")
     text
+}
+
+priv fn cmd_status_text(rss_kb: u64) -> str {
+    cmd_status_text_uid(rss_kb, 1000)
 }
 
 priv fn cmd_command_line(parts: [str]) -> Vec<u8> {
@@ -61,27 +84,59 @@ test "cli accepts each subcommand and the default sample interval" {
     assert cpu_ms(cli.parse<Command>(["memory"])?) == .None
     assert cpu_ms(cli.parse<Command>(["disk"])?) == .None
     assert process_pid_of(cli.parse<Command>(["process", "4321"])?) == .Some(4321)
+    match cli.parse<Command>(["process", "4321", "--sample-ms", "50"])? {
+        Command.Process { pid, sample_ms } => {
+            assert pid == 4321
+            assert sample_ms == 50
+        },
+        _ => assert false,
+    }
 }
 
 test "cli parses process listing options" {
     match cli.parse<Command>(["processes"])? {
-        Command.Processes { sort, limit } => {
+        Command.Processes { sort, limit, sample_ms, state, user, name } => {
             assert sort == ProcessSort.Pid
             assert limit is .None
+            assert sample_ms == 250
+            assert state is .None
+            assert user is .None
+            assert name is .None
         },
         _ => assert false,
     }
     match cli.parse<Command>(["processes", "--sort", "rss", "--limit", "5"])? {
-        Command.Processes { sort, limit } => {
+        Command.Processes { sort, limit, sample_ms, state, user, name } => {
             assert sort == ProcessSort.Rss
             assert limit is .Some(5)
+            assert sample_ms == 250
+            assert state is .None && user is .None && name is .None
         },
         _ => assert false,
     }
     match cli.parse<Command>(["processes", "--limit", "12", "--sort", "name"])? {
-        Command.Processes { sort, limit } => {
+        Command.Processes { sort, limit, .. } => {
             assert sort == ProcessSort.Name
             assert limit is .Some(12)
+        },
+        _ => assert false,
+    }
+    match cli.parse<Command>([
+        "processes",
+        "--sort", "cpu",
+        "--limit", "7",
+        "--sample-ms", "50",
+        "--state", "R",
+        "--user", "0",
+        "--name", "worker",
+    ])? {
+        Command.Processes { sort, limit, sample_ms, state, user, name } => {
+            assert sort == ProcessSort.Cpu
+            assert limit is .Some(7)
+            assert sample_ms == 50
+            assert state is .Some("R")
+            assert user is .Some(0)
+            assert name is .Some("worker")
         },
         _ => assert false,
     }
@@ -97,11 +152,14 @@ test "cli rejects a missing, unknown, or malformed subcommand" {
     assert bad_number.contains("expected a number")
     let extra = usage_text(["memory", "extra"])
     assert extra.contains("unexpected argument 'extra'")
-    let bad_sort = usage_text(["processes", "--sort", "cpu"])
-    assert bad_sort.contains("invalid value 'cpu'")
+    let bad_sort = usage_text(["processes", "--sort", "bogus"])
+    assert bad_sort.contains("invalid value 'bogus'")
     assert bad_sort.contains("pid")
+    assert bad_sort.contains("cpu")
     let bad_limit = usage_text(["processes", "--limit", "many"])
     assert bad_limit.contains("invalid value 'many'")
+    let bad_process_ms = usage_text(["process", "1", "--sample-ms", "soon"])
+    assert bad_process_ms.contains("invalid value 'soon' for '--sample-ms <SAMPLE_MS>'")
     let missing_pid = usage_text(["process"])
     assert missing_pid.contains("<PID>")
     let bad_pid = usage_text(["process", "abc"])
@@ -125,8 +183,13 @@ test "cli help and version are reported through cli.Usage" {
     let processes_help = versioned_usage(["processes", "--help"])
     assert processes_help.contains("--sort")
     assert processes_help.contains("--limit")
+    assert processes_help.contains("--sample-ms")
+    assert processes_help.contains("--state")
+    assert processes_help.contains("--user")
+    assert processes_help.contains("--name")
     let process_help = versioned_usage(["process", "--help"])
     assert process_help.contains("PID")
+    assert process_help.contains("--sample-ms")
 }
 
 test "memory command captures a clean report" {
@@ -209,24 +272,27 @@ test "processes command lists sorted rows and applies a limit" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
         std.sys.Fs.make_dir_all("/proc/2")?
         std.sys.Fs.make_dir_all("/proc/10")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
         std.sys.write_text("/proc/2/stat", cmd_stat_line(2, "beta", 10))?
         std.sys.write_text("/proc/2/status", cmd_status_text(2048))?
         std.sys.write_text("/proc/10/stat", cmd_stat_line(10, "alpha", 1))?
         std.sys.write_text("/proc/10/status", cmd_status_text(1024))?
-        let code = run_command(Command.Processes { sort: ProcessSort.Rss, limit: .Some(1) })
+        let code = run_command(cmd_processes(ProcessSort.Rss, .Some(1)))
         assert code == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.starts_with("PID  PPID  STATE      RSS  COMMAND\n")
+        assert out.starts_with("PID  PPID   UID  STATE  CPU%      RSS  ELAPSED  COMMAND\n")
         assert out.contains("beta")
         assert out.contains("2.0 MiB")
+        assert out.contains("0.0%")
+        assert out.contains("1h02m")
         assert !out.contains("alpha")
     }
 }
 
 test "processes command reports zero limit before reading procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Processes { sort: ProcessSort.Pid, limit: .Some(0) })
+        let code = run_command(cmd_processes(ProcessSort.Pid, .Some(0)))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -237,9 +303,10 @@ test "processes command reports zero limit before reading procfs" {
 test "processes command warns on bad records without hiding other rows" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
         std.sys.Fs.make_dir_all("/proc/99")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
         std.sys.write_text("/proc/99/stat", "bad\n")?
         std.sys.write_text("/proc/99/status", cmd_status_text(0))?
-        let code = run_command(Command.Processes { sort: ProcessSort.Pid, limit: .None })
+        let code = run_command(cmd_processes(ProcessSort.Pid, .None))
         assert code == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "No processes to display.\n"
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -250,7 +317,7 @@ test "processes command warns on bad records without hiding other rows" {
 
 test "processes command reports an unreadable procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Processes { sort: ProcessSort.Pid, limit: .None })
+        let code = run_command(cmd_processes(ProcessSort.Pid, .None))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -262,12 +329,13 @@ test "processes command reports an unreadable procfs" {
 test "process command prints labelled detail from procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
         std.sys.Fs.make_dir_all("/proc/42/fd")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
         std.sys.write_text("/proc/42/stat", cmd_stat_line(42, "worker", 1))?
         std.sys.write_text("/proc/42/status", cmd_status_text(2048))?
         std.sys.Fs.write("/proc/42/cmdline", cmd_command_line(["worker", "--flag"]))?
         std.sys.Fs.write("/proc/42/fd/0", [0u8])?
         std.sys.Fs.write("/proc/42/fd/1", [1u8])?
-        let code = run_command(Command.Process { pid: 42 })
+        let code = run_command(cmd_process(42))
         assert code == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -275,6 +343,9 @@ test "process command prints labelled detail from procfs" {
         assert out.contains("Threads  1\n")
         assert out.contains("UID      1000\n")
         assert out.contains("GID      1000\n")
+        assert out.contains("CPU      0.0%\n")
+        assert out.contains("Started  1970-01-01T00:00:00Z\n")
+        assert out.contains("Elapsed  1h02m\n")
         assert out.contains("VM size  4.0 MiB\n")
         assert out.contains("RSS      2.0 MiB\n")
         assert out.contains("Command  worker --flag\n")
@@ -284,7 +355,7 @@ test "process command prints labelled detail from procfs" {
 
 test "process command rejects zero pid before reading procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Process { pid: 0 })
+        let code = run_command(cmd_process(0))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -294,7 +365,7 @@ test "process command rejects zero pid before reading procfs" {
 
 test "process command reports a missing process" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Process { pid: 999 })
+        let code = run_command(cmd_process(999))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -307,12 +378,110 @@ test "process command reports a missing process" {
 test "process command reads the live current process" {
     provide { std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
         let me: u64 = std.os.current_pid().to_u64()
-        let code = run_command(Command.Process { pid: me })
+        let code = run_command(Command.Process { pid: me, sample_ms: 50 })
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("PID      $me\n")
         assert out.contains("Name     ")
         assert out.contains("Command  ")
         assert out.contains("FDs      ")
+    }
+}
+
+test "processes command filters by state, user, and name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc/2")?
+        std.sys.Fs.make_dir_all("/proc/3")?
+        std.sys.Fs.make_dir_all("/proc/4")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
+        std.sys.write_text("/proc/2/stat", cmd_stat_line_full(2, "worker", 1, "S"))?
+        std.sys.write_text("/proc/2/status", cmd_status_text_uid(1024, 1000))?
+        std.sys.write_text("/proc/3/stat", cmd_stat_line_full(3, "other", 1, "R"))?
+        std.sys.write_text("/proc/3/status", cmd_status_text_uid(1024, 0))?
+        std.sys.write_text("/proc/4/stat", cmd_stat_line_full(4, "worker", 1, "R"))?
+        std.sys.write_text("/proc/4/status", cmd_status_text_uid(2048, 1000))?
+        let code = run_command(Command.Processes {
+            sort: ProcessSort.Pid,
+            limit: .None,
+            sample_ms: 50,
+            state: .Some("R"),
+            user: .Some(1000),
+            name: .Some("worker"),
+        })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 2
+        assert out.contains("COMMAND")
+        assert out.contains("worker")
+        assert !out.contains("other")
+    }
+}
+
+test "processes command rejects an invalid state filter before reading procfs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Processes {
+            sort: ProcessSort.Pid,
+            limit: .None,
+            sample_ms: 250,
+            state: .Some("RR"),
+            user: .None,
+            name: .None,
+        })
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: error: --state must be a single printable character")
+    }
+}
+
+test "processes command rejects an out-of-range sample interval before reading procfs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Processes {
+            sort: ProcessSort.Pid,
+            limit: .None,
+            sample_ms: 10,
+            state: .None,
+            user: .None,
+            name: .None,
+        })
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: error: sample interval must be between 50 and 60000 milliseconds")
+        assert err.contains("--sample-ms")
+    }
+}
+
+test "process command rejects an out-of-range sample interval before reading procfs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Process { pid: 42, sample_ms: 10 })
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: error: sample interval must be between 50 and 60000 milliseconds")
+        assert err.contains("--sample-ms")
+    }
+}
+
+@target(os: "linux")
+test "processes command lists live procfs rows" {
+    provide { std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Processes {
+            sort: ProcessSort.Pid,
+            limit: .Some(3),
+            sample_ms: 50,
+            state: .None,
+            user: .None,
+            name: .None,
+        })
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 4
+        assert lines[0].contains("CPU%")
+        assert lines[0].contains("ELAPSED")
+        assert lines[0].contains("COMMAND")
     }
 }

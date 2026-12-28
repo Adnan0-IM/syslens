@@ -1,7 +1,11 @@
 namespace syslens
 
+priv fn proc_stat_line_full(pid: u64, comm: str, state: str, ppid: u64, threads: str, utime: str, stime: str, start_ticks: str) -> str {
+    "$pid ($comm) $state $ppid 1 1 0 -1 4194304 10 0 0 0 $utime $stime 0 0 20 0 $threads 0 $start_ticks 1048576 256 0 0"
+}
+
 priv fn proc_stat_line(pid: u64, comm: str, state: str, ppid: u64, threads: str) -> str {
-    "$pid ($comm) $state $ppid 1 1 1 0 -1 4194304 10 0 0 0 5 6 0 0 20 $threads 0 123456 1048576 256 0 0"
+    proc_stat_line_full(pid, comm, state, ppid, threads, "5", "6", "123456")
 }
 
 priv fn proc_status_text(rss_kb: u64) -> str {
@@ -35,16 +39,57 @@ priv fn proc_status_error_of(text: str) -> ProcessError {
     }
 }
 
+priv fn proc_uptime_error_of(text: str) -> ProcessError {
+    try {
+        let _ = parse_uptime_ms(text)?
+        ProcessError { source: "", line: 0, message: "expected parse_uptime_ms to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn proc_summary_full(
+    pid: u64,
+    ppid: u64,
+    uid: u64,
+    state: u8,
+    name: str,
+    rss_bytes: u64,
+    cpu_pm: u64,
+    elapsed_secs: u64,
+) -> ProcessSummary {
+    ProcessSummary {
+        pid,
+        ppid,
+        state,
+        name: name.clone(),
+        uid,
+        rss_bytes,
+        cpu_pm,
+        elapsed_secs,
+        started_epoch_secs: 0,
+    }
+}
+
 priv fn proc_summary(pid: u64, ppid: u64, state: u8, name: str, rss_bytes: u64) -> ProcessSummary {
-    ProcessSummary { pid, ppid, state, name: name.clone(), rss_bytes }
+    proc_summary_full(pid, ppid, 1000, state, name, rss_bytes, 0, 0)
+}
+
+priv fn proc_summary_error(state: Option<str>, user: Option<u64>, name: Option<str>) -> ProcessError {
+    try {
+        let _ = process_filter(state, user, name)?
+        ProcessError { source: "", line: 0, message: "expected process_filter to fail" }
+    } catch {
+        e => e,
+    }
 }
 
 priv fn proc_sample_report() -> ProcessReport {
     ProcessReport {
         processes: [
-            proc_summary(5, 1, 'S', "beta", 100),
-            proc_summary(2, 0, 'R', "alpha", 500),
-            proc_summary(9, 5, 'S', "gamma", 500),
+            proc_summary_full(5, 1, 1000, 'S', "beta", 100, 250, 90),
+            proc_summary_full(2, 0, 0, 'R', "alpha", 500, 750, 10),
+            proc_summary_full(9, 5, 1000, 'S', "gamma", 500, 750, 3600),
         ],
         warnings: ["first warning"],
     }
@@ -79,6 +124,8 @@ test "process stat parses comm with spaces and parentheses" {
     assert stat.state == 'S'
     assert stat.name == "worker (one) two"
     assert stat.threads == 7
+    assert stat.cpu_ticks == 11
+    assert stat.start_ticks == 123456
 }
 
 test "process stat rejects malformed records with source and line" {
@@ -105,13 +152,89 @@ test "process stat rejects malformed records with source and line" {
     assert e.message.contains("invalid process state")
 
     let e = proc_stat_error_of("123 (x) S 1 2\n")
-    assert e.message.contains("expected at least 18 fields after process name")
+    assert e.message.contains("expected at least 20 fields after process name")
 
     let e = proc_stat_error_of("123 (x) S nope 1 1 1 0 -1 4194304 10 0 0 0 5 6 0 0 20 0 1 0 123456")
     assert e.message.contains("invalid parent process id")
 
     let e = proc_stat_error_of(proc_stat_line(123, "x", "S", 1, "many"))
     assert e.message.contains("invalid thread count")
+
+    let e = proc_stat_error_of(proc_stat_line_full(123, "x", "S", 1, "1", "bad", "6", "123456"))
+    assert e.message.contains("invalid user CPU time")
+
+    let e = proc_stat_error_of(proc_stat_line_full(123, "x", "S", 1, "1", "5", "bad", "123456"))
+    assert e.message.contains("invalid system CPU time")
+
+    let e = proc_stat_error_of(proc_stat_line_full(123, "x", "S", 1, "1", "18446744073709551615", "1", "123456"))
+    assert e.message.contains("process CPU time overflows")
+
+    let e = proc_stat_error_of(proc_stat_line_full(123, "x", "S", 1, "1", "5", "6", "later"))
+    assert e.message.contains("invalid process start time")
+
+    let e = proc_stat_error_of(proc_stat_line_full(123, "x", "S", 1, "1", "5", "6", "18446744073709551615"))
+    assert e.message.contains("process start time is too large")
+}
+
+test "uptime parsing converts seconds to milliseconds and rejects junk" {
+    assert parse_uptime_ms("12345.67 9999.00\n")? == 12345670
+    assert parse_uptime_ms("1.2")? == 1200
+    assert parse_uptime_ms("1.2345")? == 1234
+    assert parse_uptime_ms("42")? == 42000
+    assert parse_uptime_ms("0.00")? == 0
+
+    let empty = proc_uptime_error_of("")
+    assert empty.source == "/proc/uptime"
+    assert empty.message.contains("empty uptime file")
+
+    let bad = proc_uptime_error_of("1.2.3\n")
+    assert bad.line == 1
+    assert bad.message.contains("invalid uptime seconds")
+
+    let overflow = proc_uptime_error_of("18446744073709551615")
+    assert overflow.message.contains("uptime value is too large")
+}
+
+test "process timing converts start ticks and uptime into elapsed and wall time" {
+    let (elapsed, started) = process_timing(123400, 1244000, 1700000000i64 * 1_000_000_000i64)
+    assert elapsed == 10
+    assert started == 1699999990
+
+    let (future_elapsed, future_started) = process_timing(200000, 100000, 1700000000i64 * 1_000_000_000i64)
+    assert future_elapsed == 0
+    assert future_started == 1700000000
+
+    let (epoch_elapsed, epoch_started) = process_timing(0, 5000, 1_000_000_000i64)
+    assert epoch_elapsed == 5
+    assert epoch_started == 0
+}
+
+test "process CPU utilization handles deltas, PID reuse, and backwards counters" {
+    assert sample_cpu_pm(100, 50, 100, 75, 250_000_000) is .Some(1000)
+    assert sample_cpu_pm(100, 50, 100, 51, 250_000_000) is .Some(40)
+    assert sample_cpu_pm(100, 50, 100, 50, 250_000_000) is .Some(0)
+    assert sample_cpu_pm(100, 50, 200, 999, 250_000_000) is .Some(0)
+    assert sample_cpu_pm(100, 50, 100, 49, 250_000_000) is .None
+    assert sample_cpu_pm(100, 50, 100, 51, 0) is .Some(0)
+    assert sample_cpu_pm(100, 50, 100, 52, 300_000_000) is .Some(67)
+}
+
+test "filters validate state and name inputs" {
+    let bad_state = proc_summary_error(.Some(""), .None, .None)
+    assert bad_state.source == "--state"
+    assert bad_state.message.contains("single printable character")
+    let long_state = proc_summary_error(.Some("RR"), .None, .None)
+    assert long_state.message.contains("single printable character")
+    let blank_state = proc_summary_error(.Some(" "), .None, .None)
+    assert blank_state.message.contains("single printable character")
+    let empty_name = proc_summary_error(.None, .None, .Some(""))
+    assert empty_name.source == "--name"
+    assert empty_name.message.contains("must not be empty")
+
+    let filter = process_filter(.Some("R"), .Some(1000), .Some("worker"))?
+    assert filter.state is .Some(82)
+    assert filter.user is .Some(1000)
+    assert filter.name is .Some("worker")
 }
 
 test "process status parses uid, gid, and memory fields" {
@@ -186,7 +309,34 @@ test "display_command_line joins argv and escapes control bytes" {
     assert escaped == expected
 }
 
-test "arrange_processes sorts, limits, and keeps warnings" {
+test "filter_processes applies state, user, and name filters" {
+    let by_state = filter_processes(move proc_sample_report(), process_filter(.Some("R"), .None, .None)?)
+    assert by_state.processes.len() == 1
+    assert by_state.processes[0].pid == 2
+    assert by_state.warnings.len() == 1
+
+    let by_user = filter_processes(move proc_sample_report(), process_filter(.None, .Some(1000), .None)?)
+    assert by_user.processes.len() == 2
+    assert by_user.processes[0].pid == 5 && by_user.processes[1].pid == 9
+
+    let by_name = filter_processes(move proc_sample_report(), process_filter(.None, .None, .Some("alpha"))?)
+    assert by_name.processes.len() == 1
+    assert by_name.processes[0].pid == 2
+
+    let combined = filter_processes(
+        move proc_sample_report(),
+        process_filter(.Some("S"), .Some(1000), .Some("gamma"))?,
+    )
+    assert combined.processes.len() == 1
+    assert combined.processes[0].pid == 9
+    assert combined.warnings.len() == 1
+
+    let everything = filter_processes(move proc_sample_report(), process_filter(.None, .None, .None)?)
+    assert everything.processes.len() == 3
+    assert everything.warnings.len() == 1
+}
+
+test "arrange_processes sorts by pid, rss, name, or cpu and limits rows" {
     let by_pid = arrange_processes(move proc_sample_report(), ProcessSort.Pid, .None)
     assert by_pid.processes.len() == 3
     assert by_pid.processes[0].pid == 2
@@ -205,6 +355,11 @@ test "arrange_processes sorts, limits, and keeps warnings" {
     assert by_name.processes[1].name == "beta"
     assert by_name.processes[2].name == "gamma"
 
+    let by_cpu = arrange_processes(move proc_sample_report(), ProcessSort.Cpu, .None)
+    assert by_cpu.processes[0].pid == 2 && by_cpu.processes[0].cpu_pm == 750
+    assert by_cpu.processes[1].pid == 9 && by_cpu.processes[1].cpu_pm == 750
+    assert by_cpu.processes[2].pid == 5 && by_cpu.processes[2].cpu_pm == 250
+
     let none = arrange_processes(move proc_sample_report(), ProcessSort.Pid, .Some(0))
     assert none.processes.len() == 0
     assert none.warnings.len() == 1
@@ -216,18 +371,31 @@ test "arrange_processes sorts, limits, and keeps warnings" {
 test "render_processes aligns columns and handles empty reports" {
     let report = ProcessReport {
         processes: [
-            proc_summary(1, 0, 'R', "init", 0),
-            proc_summary(12345, 999, 'S', "longer-name", 5242880),
+            proc_summary_full(1, 0, 1000, 'R', "init", 1000, 125, 75),
+            proc_summary_full(12345, 999, 65534, 'S', "longer-name", 5242880, 0, 3665),
         ],
         warnings: [],
     }
-    let expected = "  PID  PPID  STATE      RSS  COMMAND\n"
-    expected.push("    1     0  R          0 B  init\n")
-    expected.push("12345   999  S      5.0 MiB  longer-name\n")
+    let expected = "  PID  PPID    UID  STATE   CPU%      RSS  ELAPSED  COMMAND\n"
+    expected.push("    1     0   1000  R      12.5%   1000 B    1m15s  init\n")
+    expected.push("12345   999  65534  S       0.0%  5.0 MiB    1h01m  longer-name\n")
     assert render_processes(report) == expected
 
     let empty = ProcessReport { processes: [], warnings: [] }
     assert render_processes(empty) == "No processes to display.\n"
+}
+
+test "elapsed durations and start timestamps are formatted compactly" {
+    assert show_elapsed(0) == "0s"
+    assert show_elapsed(45) == "45s"
+    assert show_elapsed(60) == "1m00s"
+    assert show_elapsed(125) == "2m05s"
+    assert show_elapsed(3600) == "1h00m"
+    assert show_elapsed(3665) == "1h01m"
+    assert show_elapsed(90061) == "1d01h"
+    assert format_start_time(0) == "1970-01-01T00:00:00Z"
+    assert format_start_time(1700000000) == "2023-11-14T22:13:20Z"
+    assert format_start_time(std.u64.MAX) == "2262-04-11T23:47:16Z"
 }
 
 test "render_process prints labelled detail and optional fields" {
@@ -245,6 +413,9 @@ test "render_process prints labelled detail and optional fields" {
         exe: .Some("/bin/bash"),
         cwd: .Some("/home/user"),
         open_fds: .Some(3),
+        cpu_pm: 125,
+        elapsed_secs: 75,
+        started_epoch_secs: 1700000000,
     }
     let expected = "PID      42\n"
     expected.push("Name     bash\n")
@@ -253,6 +424,9 @@ test "render_process prints labelled detail and optional fields" {
     expected.push("Threads  2\n")
     expected.push("UID      1000\n")
     expected.push("GID      1000\n")
+    expected.push("CPU      12.5%\n")
+    expected.push("Started  2023-11-14T22:13:20Z\n")
+    expected.push("Elapsed  1m15s\n")
     expected.push("VM size  10.0 MiB\n")
     expected.push("RSS      1.0 MiB\n")
     expected.push("Command  bash -c echo hi\n")
@@ -275,9 +449,15 @@ test "render_process prints labelled detail and optional fields" {
         exe: .None,
         cwd: .None,
         open_fds: .None,
+        cpu_pm: 0,
+        elapsed_secs: 0,
+        started_epoch_secs: 0,
     }
     let rendered = render_process(kernel)
     assert rendered.contains("Command  [kthreadd]\n")
+    assert rendered.contains("CPU      0.0%\n")
+    assert rendered.contains("Started  1970-01-01T00:00:00Z\n")
+    assert rendered.contains("Elapsed  0s\n")
     assert rendered.contains("VM size  0 B\n")
     assert rendered.contains("RSS      0 B\n")
     assert rendered.ends_with("Exe      unavailable\nCWD      unavailable\nFDs      unavailable\n")
@@ -298,6 +478,9 @@ test "render_process escapes unusual paths for display" {
         exe: .Some("/opt/a\\b"),
         cwd: .Some("/tmp/tab\there"),
         open_fds: .None,
+        cpu_pm: 0,
+        elapsed_secs: 0,
+        started_epoch_secs: 0,
     }
     let rendered = render_process(detail)
     assert rendered.contains("Exe      /opt/a\\\\b\n")
@@ -306,13 +489,15 @@ test "render_process escapes unusual paths for display" {
 
 @target(os: "linux")
 test "read_processes reads fake procfs, skips vanished entries, and warns on bad records" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/proc/5")?
         std.sys.Fs.make_dir_all("/proc/20")?
         std.sys.Fs.make_dir_all("/proc/99")?
         std.sys.Fs.make_dir_all("/proc/98")?
         std.sys.Fs.make_dir_all("/proc/7")?
         std.sys.Fs.make_dir_all("/proc/sys")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
 
         std.sys.write_text("/proc/5/stat", proc_stat_line(5, "alpha", "S", 1, "1"))?
         std.sys.write_text("/proc/5/status", proc_status_text(1000))?
@@ -327,11 +512,15 @@ test "read_processes reads fake procfs, skips vanished entries, and warns on bad
         std.sys.write_text("/proc/99/stat", "bad\n")?
         std.sys.write_text("/proc/99/status", proc_status_text(1))?
 
-        let report = read_processes()?
+        let report = read_processes(250)?
         assert report.processes.len() == 2
         assert report.processes[0].pid == 5 && report.processes[0].ppid == 1
         assert report.processes[0].name == "alpha" && report.processes[0].state == 'S'
+        assert report.processes[0].uid == 1000
         assert report.processes[0].rss_bytes == 1024000
+        assert report.processes[0].cpu_pm == 0
+        assert report.processes[0].elapsed_secs == 3765
+        assert report.processes[0].started_epoch_secs == 1699996235
         assert report.processes[1].pid == 20 && report.processes[1].ppid == 5
         assert report.processes[1].name == "beta (x)" && report.processes[1].state == 'R'
         assert report.processes[1].rss_bytes == 2097152
@@ -345,10 +534,24 @@ test "read_processes reads fake procfs, skips vanished entries, and warns on bad
 }
 
 @target(os: "linux")
-test "read_processes reports an unreadable proc root" {
-    provide { std.sys.MemFs } {
+test "read_processes rejects an out-of-range sample interval before reading procfs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let e = try {
-            let _ = read_processes()?
+            let _ = read_processes(10)?
+            ProcessError { source: "", line: 0, message: "expected read_processes to fail" }
+        } catch {
+            e => e
+        }
+        assert e.source == "--sample-ms"
+        assert e.message.contains("between 50 and 60000 milliseconds")
+    }
+}
+
+@target(os: "linux")
+test "read_processes reports an unreadable proc root" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let e = try {
+            let _ = read_processes(250)?
             ProcessError { source: "", line: 0, message: "expected read_processes to fail" }
         } catch {
             e => e
@@ -360,21 +563,26 @@ test "read_processes reports an unreadable proc root" {
 
 @target(os: "linux")
 test "read_process_detail reads the required files and optional descriptors" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/proc/42/fd")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
         std.sys.write_text("/proc/42/stat", proc_stat_line(42, "worker", "S", 1, "2"))?
         std.sys.write_text("/proc/42/status", proc_status_text(2048))?
         std.sys.Fs.write("/proc/42/cmdline", proc_command_line(["worker", "--flag"]))?
         std.sys.Fs.write("/proc/42/fd/0", [0u8])?
         std.sys.Fs.write("/proc/42/fd/1", [1u8])?
 
-        let detail = read_process_detail(42)?
+        let detail = read_process_detail(42, 250)?
         assert detail.pid == 42 && detail.ppid == 1
         assert detail.state == 'S' && detail.name == "worker"
         assert detail.threads == 2
         assert detail.uid == 1000 && detail.gid == 2000
         assert detail.vm_size_bytes == 4194304
         assert detail.vm_rss_bytes == 2097152
+        assert detail.cpu_pm == 0
+        assert detail.elapsed_secs == 3765
+        assert detail.started_epoch_secs == 1699996235
         assert display_command_line(detail.command_line) == "worker --flag"
         assert detail.exe is .None && detail.cwd is .None
         assert detail.open_fds is .Some(2)
@@ -383,7 +591,7 @@ test "read_process_detail reads the required files and optional descriptors" {
         std.sys.write_text("/proc/43/stat", proc_stat_line(43, "quiet", "S", 1, "1"))?
         std.sys.write_text("/proc/43/status", proc_status_text(0))?
         std.sys.write_text("/proc/43/cmdline", "")?
-        let quiet = read_process_detail(43)?
+        let quiet = read_process_detail(43, 250)?
         assert quiet.open_fds is .None
         assert quiet.command_line.len() == 0
     }
@@ -391,9 +599,9 @@ test "read_process_detail reads the required files and optional descriptors" {
 
 @target(os: "linux")
 test "read_process_detail rejects a missing process and a mismatched stat record" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let missing = try {
-            let _ = read_process_detail(999)?
+            let _ = read_process_detail(999, 250)?
             ProcessError { source: "", line: 0, message: "expected read_process_detail to fail" }
         } catch {
             e => e
@@ -406,7 +614,7 @@ test "read_process_detail rejects a missing process and a mismatched stat record
         std.sys.write_text("/proc/42/status", proc_status_text(0))?
         std.sys.write_text("/proc/42/cmdline", "")?
         let mismatch = try {
-            let _ = read_process_detail(42)?
+            let _ = read_process_detail(42, 250)?
             ProcessError { source: "", line: 0, message: "expected read_process_detail to fail" }
         } catch {
             e => e
@@ -418,8 +626,8 @@ test "read_process_detail rejects a missing process and a mismatched stat record
 
 @target(os: "linux")
 test "read_processes lists live procfs processes" {
-    provide { std.sys.SystemFs } {
-        let report = read_processes()?
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let report = read_processes(50)?
         assert report.processes.len() > 0
         for process in report.processes {
             assert process.pid > 0

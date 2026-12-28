@@ -3,7 +3,7 @@ namespace syslens
 
 /// `a * b / c`, rounded to nearest with ties upward and saturated when the answer
 /// does not fit in `u64`. A zero divisor answers zero.
-priv fn ratio_rounded(a: u64, b: u64, c: u64) -> u64 {
+pub fn ratio_rounded(a: u64, b: u64, c: u64) -> u64 {
     if c == 0 {
         return 0
     }
