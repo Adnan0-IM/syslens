@@ -1,0 +1,185 @@
+namespace syslens
+
+priv fn jt_usage(used_pm: u64, user_pm: u64, system_pm: u64, steal_pm: u64, idle_pm: u64) -> CpuUsage {
+    CpuUsage { used_pm, user_pm, system_pm, steal_pm, idle_pm }
+}
+
+priv fn jt_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn jt_command_line(parts: [str]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    for part in parts {
+        bytes.push_str(part)
+        bytes.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn jt_detail() -> ProcessDetail {
+    ProcessDetail {
+        pid: 42,
+        ppid: 1,
+        state: 'S',
+        name: "worker \"one\"",
+        threads: 3,
+        uid: 1000,
+        gid: 2000,
+        vm_size_bytes: 10485760,
+        vm_rss_bytes: 1048576,
+        command_line: jt_command_line(["worker", "--flag", "a b"]),
+        exe: .Some("/usr/bin/worker"),
+        cwd: .Some("/home/user/project"),
+        open_fds: .Some(4),
+        cpu_pm: 125,
+        elapsed_secs: 75,
+        started_epoch_secs: 1700000000,
+    }
+}
+
+test "JSON CPU report includes every utilization field and load averages" {
+    let report = CpuReport {
+        logical_cpus: 2,
+        overall: jt_usage(125, 90, 30, 5, 875),
+        cores: [
+            CoreUsage { id: 0, usage: jt_usage(100, 70, 25, 5, 900) },
+            CoreUsage { id: 1, usage: jt_usage(150, 110, 35, 5, 850) },
+        ],
+        warnings: ["cpu0 offline"],
+        load: LoadAverage { one: 42, five: 123, fifteen: 456 },
+        model: .Some("Test CPU"),
+        interval_ms: 250,
+    }
+    let expected = "{\"logical_cpus\":2,\"sample_ms\":250,\"model\":\"Test CPU\","
+    expected.push("\"overall\":{\"used_percent\":12.5,\"user_percent\":9.0,\"system_percent\":3.0,\"steal_percent\":0.5,\"idle_percent\":87.5},")
+    expected.push("\"cores\":[{\"id\":0,\"usage\":{\"used_percent\":10.0,\"user_percent\":7.0,\"system_percent\":2.5,\"steal_percent\":0.5,\"idle_percent\":90.0}},")
+    expected.push("{\"id\":1,\"usage\":{\"used_percent\":15.0,\"user_percent\":11.0,\"system_percent\":3.5,\"steal_percent\":0.5,\"idle_percent\":85.0}}],")
+    expected.push("\"load_average\":{\"one_minute\":0.42,\"five_minutes\":1.23,\"fifteen_minutes\":4.56},")
+    expected.push("\"warnings\":[\"cpu0 offline\"]}\n")
+    assert render_cpu_json(move report) == expected
+
+    let unknown = CpuReport {
+        logical_cpus: 1,
+        overall: jt_usage(0, 0, 0, 0, 1000),
+        cores: [],
+        warnings: [],
+        load: LoadAverage { one: 0, five: 0, fifteen: 0 },
+        model: .None,
+        interval_ms: 50,
+    }
+    let parsed = std.json.Value.parse(render_cpu_json(move unknown))?
+    assert parsed.get("model")? is std.json.Value.Null
+    assert (parsed.get("cores")?.len() == 0)
+    assert (parsed.get("warnings")?.len() == 0)
+}
+
+test "JSON memory report includes totals, swap, and estimation flag" {
+    let info = MemoryInfo {
+        total_bytes: 8589934592,
+        available_bytes: 4294967296,
+        used_bytes: 4294967296,
+        swap_total_bytes: 1073741824,
+        swap_used_bytes: 536870912,
+        available_estimated: true,
+    }
+    let expected = "{\"total_bytes\":8589934592,\"available_bytes\":4294967296,\"used_bytes\":4294967296,"
+    expected.push("\"swap_total_bytes\":1073741824,\"swap_used_bytes\":536870912,\"available_estimated\":true}\n")
+    assert render_memory_json(info) == expected
+}
+
+test "JSON disk report preserves UTF-8 paths and escapes non-UTF-8 paths" {
+    let entries: Vec<DiskEntry> = [
+        DiskEntry {
+            mount_point: jt_bytes("/mnt/a b"),
+            fs_type: jt_bytes("ext4"),
+            source: jt_bytes("/dev/disk/by-label/My Disk"),
+            usage: FsUsage { total_bytes: 1000, used_bytes: 250, available_bytes: 750 },
+        },
+        DiskEntry {
+            mount_point: std.bytes.of_str("/mnt/caf\u{e9}"),
+            fs_type: jt_bytes("btrfs"),
+            source: std.bytes.of_str("/dev/sdb1"),
+            usage: FsUsage { total_bytes: 2000, used_bytes: 1500, available_bytes: 500 },
+        },
+        DiskEntry {
+            mount_point: [47u8, 109u8, 110u8, 116u8, 47u8, 255u8],
+            fs_type: jt_bytes("tmpfs"),
+            source: jt_bytes("tmpfs"),
+            usage: FsUsage { total_bytes: 0, used_bytes: 0, available_bytes: 0 },
+        },
+    ]
+    let report = DiskReport { entries, warnings: ["mount warning"] }
+    let expected = "{\"filesystems\":["
+    expected.push("{\"mount_point\":\"/mnt/a b\",\"fs_type\":\"ext4\",\"source\":\"/dev/disk/by-label/My Disk\",\"total_bytes\":1000,\"used_bytes\":250,\"available_bytes\":750,\"used_percent\":25.0},")
+    expected.push("{\"mount_point\":\"/mnt/caf\u{e9}\",\"fs_type\":\"btrfs\",\"source\":\"/dev/sdb1\",\"total_bytes\":2000,\"used_bytes\":1500,\"available_bytes\":500,\"used_percent\":75.0},")
+    expected.push("{\"mount_point\":\"/mnt/\\\\xff\",\"fs_type\":\"tmpfs\",\"source\":\"tmpfs\",\"total_bytes\":0,\"used_bytes\":0,\"available_bytes\":0,\"used_percent\":0.0}")
+    expected.push("],\"warnings\":[\"mount warning\"]}\n")
+    assert render_disk_json(move report) == expected
+}
+
+test "JSON process list reports sampled CPU, memory, elapsed, and start time" {
+    let processes: Vec<ProcessSummary> = [
+        ProcessSummary {
+            pid: 5,
+            ppid: 1,
+            state: 'S',
+            name: "worker \"a\"",
+            uid: 1000,
+            rss_bytes: 5242880,
+            cpu_pm: 125,
+            elapsed_secs: 75,
+            started_epoch_secs: 1700000000,
+        },
+        ProcessSummary {
+            pid: 2,
+            ppid: 0,
+            state: 'R',
+            name: "init",
+            uid: 0,
+            rss_bytes: 0,
+            cpu_pm: 0,
+            elapsed_secs: 0,
+            started_epoch_secs: 0,
+        },
+    ]
+    let report = ProcessReport { processes, warnings: ["pid 9 skipped"] }
+    let expected = "{\"sample_ms\":250,\"processes\":["
+    expected.push("{\"pid\":5,\"ppid\":1,\"uid\":1000,\"state\":\"S\",\"name\":\"worker \\\"a\\\"\",\"cpu_percent\":12.5,\"rss_bytes\":5242880,\"elapsed_seconds\":75,\"started_at\":\"2023-11-14T22:13:20Z\"},")
+    expected.push("{\"pid\":2,\"ppid\":0,\"uid\":0,\"state\":\"R\",\"name\":\"init\",\"cpu_percent\":0.0,\"rss_bytes\":0,\"elapsed_seconds\":0,\"started_at\":\"1970-01-01T00:00:00Z\"}")
+    expected.push("],\"warnings\":[\"pid 9 skipped\"]}\n")
+    assert render_processes_json(move report, 250) == expected
+}
+
+test "JSON process detail includes optional fields and null when unavailable" {
+    let expected = "{\"sample_ms\":250,\"pid\":42,\"ppid\":1,\"uid\":1000,\"gid\":2000,\"state\":\"S\","
+    expected.push("\"name\":\"worker \\\"one\\\"\",\"threads\":3,\"cpu_percent\":12.5,\"rss_bytes\":1048576,\"vm_size_bytes\":10485760,")
+    expected.push("\"elapsed_seconds\":75,\"started_at\":\"2023-11-14T22:13:20Z\",\"command_line\":\"worker --flag a b\",")
+    expected.push("\"exe\":\"/usr/bin/worker\",\"cwd\":\"/home/user/project\",\"open_fds\":4}\n")
+    assert render_process_json(move jt_detail(), 250) == expected
+
+    let minimal = ProcessDetail {
+        pid: 7,
+        ppid: 0,
+        state: 'I',
+        name: "kthreadd",
+        threads: 1,
+        uid: 0,
+        gid: 0,
+        vm_size_bytes: 0,
+        vm_rss_bytes: 0,
+        command_line: [],
+        exe: .None,
+        cwd: .None,
+        open_fds: .None,
+        cpu_pm: 0,
+        elapsed_secs: 0,
+        started_epoch_secs: 0,
+    }
+    let parsed = std.json.Value.parse(render_process_json(move minimal, 50))?
+    assert parsed.get("exe")? is std.json.Value.Null
+    assert parsed.get("cwd")? is std.json.Value.Null
+    assert parsed.get("open_fds")? is std.json.Value.Null
+    assert parsed.get("command_line")? == std.json.Value.Str { value: "" }
+    assert parsed.get("started_at")? == std.json.Value.Str { value: "1970-01-01T00:00:00Z" }
+}

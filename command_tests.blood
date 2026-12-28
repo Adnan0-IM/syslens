@@ -19,32 +19,51 @@ priv fn versioned_usage(args: Vec<str>) -> str {
 }
 
 priv fn cpu_ms(cmd: Command) -> Option<u64> {
-    match cmd {
-        Command.Cpu { sample_ms } => .Some(sample_ms),
+    match cmd.action {
+        Action.Cpu { sample_ms } => .Some(sample_ms),
         _ => .None,
     }
 }
 
 priv fn process_pid_of(cmd: Command) -> Option<u64> {
-    match cmd {
-        Command.Process { pid, .. } => .Some(pid),
+    match cmd.action {
+        Action.Process { pid, .. } => .Some(pid),
         _ => .None,
     }
 }
 
-priv fn cmd_processes(sort: ProcessSort, limit: Option<u64>) -> Command {
-    Command.Processes {
-        sort,
-        limit,
-        sample_ms: 250,
-        state: .None,
-        user: .None,
-        name: .None,
+priv fn cmd_cpu(sample_ms: u64) -> Command {
+    Command { json: false, action: Action.Cpu { sample_ms } }
+}
+
+priv fn cmd_memory() -> Command {
+    Command { json: false, action: Action.Memory }
+}
+
+priv fn cmd_disk() -> Command {
+    Command { json: false, action: Action.Disk }
+}
+
+priv fn cmd_processes_full(
+    sort: ProcessSort,
+    limit: Option<u64>,
+    sample_ms: u64,
+    state: Option<str>,
+    user: Option<u64>,
+    name: Option<str>,
+) -> Command {
+    Command {
+        json: false,
+        action: Action.Processes { sort, limit, sample_ms, state: state.clone(), user, name: name.clone() },
     }
 }
 
+priv fn cmd_processes(sort: ProcessSort, limit: Option<u64>) -> Command {
+    cmd_processes_full(sort, limit, 250, .None, .None, .None)
+}
+
 priv fn cmd_process(pid: u64) -> Command {
-    Command.Process { pid, sample_ms: 250 }
+    Command { json: false, action: Action.Process { pid, sample_ms: 250 } }
 }
 
 priv fn cmd_stat_line_full(pid: u64, name: str, ppid: u64, state: str) -> str {
@@ -85,7 +104,8 @@ test "cli accepts each subcommand and the default sample interval" {
     assert cpu_ms(cli.parse<Command>(["disk"])?) == .None
     assert process_pid_of(cli.parse<Command>(["process", "4321"])?) == .Some(4321)
     match cli.parse<Command>(["process", "4321", "--sample-ms", "50"])? {
-        Command.Process { pid, sample_ms } => {
+        Command { json, action: Action.Process { pid, sample_ms } } => {
+            assert !json
             assert pid == 4321
             assert sample_ms == 50
         },
@@ -93,9 +113,42 @@ test "cli accepts each subcommand and the default sample interval" {
     }
 }
 
+test "cli parses the global JSON flag before or after a subcommand" {
+    match cli.parse<Command>(["--json", "cpu", "--sample-ms", "75"])? {
+        Command { json, action: Action.Cpu { sample_ms } } => {
+            assert json
+            assert sample_ms == 75
+        },
+        _ => assert false,
+    }
+    match cli.parse<Command>(["memory", "--json"])? {
+        Command { json, action: Action.Memory } => assert json,
+        _ => assert false,
+    }
+    match cli.parse<Command>(["disk", "--json"])? {
+        Command { json, action: Action.Disk } => assert json,
+        _ => assert false,
+    }
+    match cli.parse<Command>(["process", "42", "--json"])? {
+        Command { json, action: Action.Process { pid, .. } } => {
+            assert json
+            assert pid == 42
+        },
+        _ => assert false,
+    }
+    match cli.parse<Command>(["processes", "--sort", "cpu", "--json"])? {
+        Command { json, action: Action.Processes { sort, .. } } => {
+            assert json
+            assert sort == ProcessSort.Cpu
+        },
+        _ => assert false,
+    }
+}
+
 test "cli parses process listing options" {
     match cli.parse<Command>(["processes"])? {
-        Command.Processes { sort, limit, sample_ms, state, user, name } => {
+        Command { json, action: Action.Processes { sort, limit, sample_ms, state, user, name } } => {
+            assert !json
             assert sort == ProcessSort.Pid
             assert limit is .None
             assert sample_ms == 250
@@ -106,7 +159,7 @@ test "cli parses process listing options" {
         _ => assert false,
     }
     match cli.parse<Command>(["processes", "--sort", "rss", "--limit", "5"])? {
-        Command.Processes { sort, limit, sample_ms, state, user, name } => {
+        Command { action: Action.Processes { sort, limit, sample_ms, state, user, name }, .. } => {
             assert sort == ProcessSort.Rss
             assert limit is .Some(5)
             assert sample_ms == 250
@@ -115,7 +168,7 @@ test "cli parses process listing options" {
         _ => assert false,
     }
     match cli.parse<Command>(["processes", "--limit", "12", "--sort", "name"])? {
-        Command.Processes { sort, limit, .. } => {
+        Command { action: Action.Processes { sort, limit, .. }, .. } => {
             assert sort == ProcessSort.Name
             assert limit is .Some(12)
         },
@@ -130,7 +183,7 @@ test "cli parses process listing options" {
         "--user", "0",
         "--name", "worker",
     ])? {
-        Command.Processes { sort, limit, sample_ms, state, user, name } => {
+        Command { action: Action.Processes { sort, limit, sample_ms, state, user, name }, .. } => {
             assert sort == ProcessSort.Cpu
             assert limit is .Some(7)
             assert sample_ms == 50
@@ -177,9 +230,11 @@ test "cli help and version are reported through cli.Usage" {
     let help = versioned_usage(["--help"])
     assert help.contains("Inspect CPU, memory, processes, and filesystem usage on Linux")
     assert help.contains("Usage: syslens")
+    assert help.contains("--json")
     let cpu_help = versioned_usage(["cpu", "--help"])
     assert cpu_help.contains("--sample-ms")
     assert cpu_help.contains("50-60000")
+    assert cpu_help.contains("--json")
     let processes_help = versioned_usage(["processes", "--help"])
     assert processes_help.contains("--sort")
     assert processes_help.contains("--limit")
@@ -196,7 +251,7 @@ test "memory command captures a clean report" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
         std.sys.Fs.make_dir_all("/proc")?
         std.sys.write_text("/proc/meminfo", "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")?
-        let code = run_command(Command.Memory)
+        let code = run_command(cmd_memory())
         assert code == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let expected = "Memory  1.0 GiB total   512.0 MiB used   512.0 MiB available\nSwap    0 B total   0 B used\n"
@@ -207,7 +262,7 @@ test "memory command captures a clean report" {
 
 test "memory command reports a useful error and exit code" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Memory)
+        let code = run_command(cmd_memory())
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -218,7 +273,7 @@ test "memory command reports a useful error and exit code" {
 
 test "cpu command rejects an out-of-range interval before reading procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Cpu { sample_ms: 10 })
+        let code = run_command(cmd_cpu(10))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -234,7 +289,7 @@ test "disk command prints successful rows and reports failed mounts as warnings"
         mounts.push("2 1 0:2 / /proc rw - proc proc rw\n")
         mounts.push("3 1 0:3 / /syslens-missing-mount rw - tmpfs tmpfs rw\n")
         std.sys.write_text("/proc/self/mountinfo", mounts)?
-        let code = run_command(Command.Disk)
+        let code = run_command(cmd_disk())
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("MOUNT")
@@ -247,7 +302,7 @@ test "disk command prints successful rows and reports failed mounts as warnings"
 
 test "disk command fails cleanly when mountinfo cannot be read" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Disk)
+        let code = run_command(cmd_disk())
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -259,7 +314,7 @@ test "disk command fails cleanly when mountinfo cannot be read" {
 @target(os: "linux")
 test "cpu command samples live procfs" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Cpu { sample_ms: 50 })
+        let code = run_command(cmd_cpu(50))
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("CPU  ")
@@ -378,7 +433,7 @@ test "process command reports a missing process" {
 test "process command reads the live current process" {
     provide { std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
         let me: u64 = std.os.current_pid().to_u64()
-        let code = run_command(Command.Process { pid: me, sample_ms: 50 })
+        let code = run_command(Command { json: false, action: Action.Process { pid: me, sample_ms: 50 } })
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("PID      $me\n")
@@ -400,14 +455,14 @@ test "processes command filters by state, user, and name" {
         std.sys.write_text("/proc/3/status", cmd_status_text_uid(1024, 0))?
         std.sys.write_text("/proc/4/stat", cmd_stat_line_full(4, "worker", 1, "R"))?
         std.sys.write_text("/proc/4/status", cmd_status_text_uid(2048, 1000))?
-        let code = run_command(Command.Processes {
-            sort: ProcessSort.Pid,
-            limit: .None,
-            sample_ms: 50,
-            state: .Some("R"),
-            user: .Some(1000),
-            name: .Some("worker"),
-        })
+        let code = run_command(cmd_processes_full(
+            ProcessSort.Pid,
+            .None,
+            50,
+            .Some("R"),
+            .Some(1000),
+            .Some("worker"),
+        ))
         assert code == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -421,14 +476,14 @@ test "processes command filters by state, user, and name" {
 
 test "processes command rejects an invalid state filter before reading procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Processes {
-            sort: ProcessSort.Pid,
-            limit: .None,
-            sample_ms: 250,
-            state: .Some("RR"),
-            user: .None,
-            name: .None,
-        })
+        let code = run_command(cmd_processes_full(
+            ProcessSort.Pid,
+            .None,
+            250,
+            .Some("RR"),
+            .None,
+            .None,
+        ))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -438,14 +493,14 @@ test "processes command rejects an invalid state filter before reading procfs" {
 
 test "processes command rejects an out-of-range sample interval before reading procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Processes {
-            sort: ProcessSort.Pid,
-            limit: .None,
-            sample_ms: 10,
-            state: .None,
-            user: .None,
-            name: .None,
-        })
+        let code = run_command(cmd_processes_full(
+            ProcessSort.Pid,
+            .None,
+            10,
+            .None,
+            .None,
+            .None,
+        ))
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -456,7 +511,7 @@ test "processes command rejects an out-of-range sample interval before reading p
 
 test "process command rejects an out-of-range sample interval before reading procfs" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Process { pid: 42, sample_ms: 10 })
+        let code = run_command(Command { json: false, action: Action.Process { pid: 42, sample_ms: 10 } })
         assert code == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         let err = std.sys.Stdio.Capture.stderr_text()?
@@ -468,14 +523,14 @@ test "process command rejects an out-of-range sample interval before reading pro
 @target(os: "linux")
 test "processes command lists live procfs rows" {
     provide { std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
-        let code = run_command(Command.Processes {
-            sort: ProcessSort.Pid,
-            limit: .Some(3),
-            sample_ms: 50,
-            state: .None,
-            user: .None,
-            name: .None,
-        })
+        let code = run_command(cmd_processes_full(
+            ProcessSort.Pid,
+            .Some(3),
+            50,
+            .None,
+            .None,
+            .None,
+        ))
         assert code == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         let lines = out.lines()
@@ -483,5 +538,188 @@ test "processes command lists live procfs rows" {
         assert lines[0].contains("CPU%")
         assert lines[0].contains("ELAPSED")
         assert lines[0].contains("COMMAND")
+    }
+}
+
+test "memory command emits JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")?
+        let code = run_command(Command { json: true, action: Action.Memory })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let expected = "{\"total_bytes\":1073741824,\"available_bytes\":536870912,\"used_bytes\":536870912,"
+        expected.push("\"swap_total_bytes\":0,\"swap_used_bytes\":0,\"available_estimated\":false}\n")
+        assert out == expected
+    }
+}
+
+test "disk command emits JSON and keeps warnings on standard error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        let mounts = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        mounts.push("2 1 0:2 / /proc rw - proc proc rw\n")
+        mounts.push("3 1 0:3 / /syslens-missing-mount rw - tmpfs tmpfs rw\n")
+        std.sys.write_text("/proc/self/mountinfo", mounts)?
+        let code = run_command(Command { json: true, action: Action.Disk })
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n") && out.lines().len() == 1
+        let parsed = std.json.Value.parse(out)?
+        let filesystems = parsed.get("filesystems")?
+        assert filesystems.len() == 1
+        let root = filesystems.at(0)?
+        assert root.get("mount_point")? == std.json.Value.Str { value: "/" }
+        assert root.get("fs_type")? == std.json.Value.Str { value: "ext4" }
+        assert (root.get("total_bytes")?.as_u64() ?? 0) > 0
+        let warnings = parsed.get("warnings")?
+        assert warnings.len() == 1
+        let warning = warnings.at(0)?
+        assert warning.is_str()
+        assert (warning.as_str() ?? "").starts_with("/syslens-missing-mount: statvfs failed:")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: warning: /syslens-missing-mount: statvfs failed:")
+    }
+}
+
+test "processes command emits filtered JSON rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc/3")?
+        std.sys.Fs.make_dir_all("/proc/4")?
+        std.sys.Fs.make_dir_all("/proc/5")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        std.sys.write_text("/proc/3/stat", cmd_stat_line_full(3, "worker", 1, "S"))?
+        std.sys.write_text("/proc/3/status", cmd_status_text_uid(1024, 0))?
+        std.sys.write_text("/proc/4/stat", cmd_stat_line_full(4, "worker", 1, "R"))?
+        std.sys.write_text("/proc/4/status", cmd_status_text_uid(2048, 1000))?
+        std.sys.write_text("/proc/5/stat", cmd_stat_line_full(5, "other", 1, "R"))?
+        std.sys.write_text("/proc/5/status", cmd_status_text_uid(4096, 1000))?
+        let code = run_command(Command {
+            json: true,
+            action: Action.Processes {
+                sort: ProcessSort.Cpu,
+                limit: .Some(1),
+                sample_ms: 50,
+                state: .Some("R"),
+                user: .Some(1000),
+                name: .Some("worker"),
+            },
+        })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n") && out.lines().len() == 1
+        let parsed = std.json.Value.parse(out)?
+        assert (parsed.get("sample_ms")?.as_u64() ?? 0) == 50
+        let processes = parsed.get("processes")?
+        assert processes.len() == 1
+        let row = processes.at(0)?
+        assert (row.get("pid")?.as_u64() ?? 0) == 4
+        assert (row.get("ppid")?.as_u64() ?? 0) == 1
+        assert (row.get("uid")?.as_u64() ?? 0) == 1000
+        assert row.get("state")? == std.json.Value.Str { value: "R" }
+        assert row.get("name")? == std.json.Value.Str { value: "worker" }
+        assert (row.get("cpu_percent")?.as_f64() ?? -1.0) == 0.0
+        assert (row.get("rss_bytes")?.as_u64() ?? 0) == 2097152
+        assert (row.get("elapsed_seconds")?.as_u64() ?? 0) == 3765
+        assert row.get("started_at")? == std.json.Value.Str { value: "2023-11-14T21:10:35Z" }
+        assert parsed.get("warnings")?.len() == 0
+    }
+}
+
+test "processes command emits JSON warnings for skipped records" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc/99")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
+        std.sys.write_text("/proc/99/stat", "bad\n")?
+        std.sys.write_text("/proc/99/status", cmd_status_text(0))?
+        let code = run_command(Command {
+            json: true,
+            action: Action.Processes {
+                sort: ProcessSort.Pid,
+                limit: .None,
+                sample_ms: 250,
+                state: .None,
+                user: .None,
+                name: .None,
+            },
+        })
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let parsed = std.json.Value.parse(out)?
+        let processes = parsed.get("processes")?
+        assert processes.len() == 0
+        let warnings = parsed.get("warnings")?
+        assert warnings.len() == 1
+        assert warnings.at(0)? == std.json.Value.Str { value: "pid 99: expected 'pid (comm) state ...'" }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err == "syslens: warning: pid 99: expected 'pid (comm) state ...'\n"
+    }
+}
+
+test "process command emits JSON detail" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc/42/fd")?
+        std.sys.write_text("/proc/uptime", "5000.00 0.00\n")?
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        std.sys.write_text("/proc/42/stat", cmd_stat_line(42, "worker", 1))?
+        std.sys.write_text("/proc/42/status", cmd_status_text(2048))?
+        std.sys.Fs.write("/proc/42/cmdline", cmd_command_line(["worker", "--flag"]))?
+        std.sys.Fs.write("/proc/42/fd/0", [0u8])?
+        std.sys.Fs.write("/proc/42/fd/1", [1u8])?
+        let code = run_command(Command { json: true, action: Action.Process { pid: 42, sample_ms: 50 } })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n") && out.lines().len() == 1
+        let parsed = std.json.Value.parse(out)?
+        assert (parsed.get("sample_ms")?.as_u64() ?? 0) == 50
+        assert (parsed.get("pid")?.as_u64() ?? 0) == 42
+        assert (parsed.get("ppid")?.as_u64() ?? 0) == 1
+        assert (parsed.get("uid")?.as_u64() ?? 0) == 1000
+        assert (parsed.get("gid")?.as_u64() ?? 0) == 1000
+        assert parsed.get("state")? == std.json.Value.Str { value: "S" }
+        assert parsed.get("name")? == std.json.Value.Str { value: "worker" }
+        assert (parsed.get("threads")?.as_u64() ?? 0) == 1
+        assert (parsed.get("cpu_percent")?.as_f64() ?? -1.0) == 0.0
+        assert (parsed.get("rss_bytes")?.as_u64() ?? 0) == 2097152
+        assert (parsed.get("vm_size_bytes")?.as_u64() ?? 0) == 4194304
+        assert (parsed.get("elapsed_seconds")?.as_u64() ?? 0) == 3765
+        assert parsed.get("started_at")? == std.json.Value.Str { value: "2023-11-14T21:10:35Z" }
+        assert parsed.get("command_line")? == std.json.Value.Str { value: "worker --flag" }
+        assert parsed.get("exe")? is std.json.Value.Null
+        assert parsed.get("cwd")? is std.json.Value.Null
+        assert (parsed.get("open_fds")?.as_u64() ?? 0) == 2
+    }
+}
+
+test "JSON mode reports failures on stderr without partial output" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command { json: true, action: Action.Memory })
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: error: cannot read /proc/meminfo")
+    }
+}
+
+@target(os: "linux")
+test "cpu command emits JSON with live sampled metrics" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command { json: true, action: Action.Cpu { sample_ms: 50 } })
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n") && out.lines().len() == 1
+        let parsed = std.json.Value.parse(out)?
+        let logical = parsed.get("logical_cpus")?.as_u64() ?? 0
+        assert logical > 0
+        assert (parsed.get("sample_ms")?.as_u64() ?? 0) == 50
+        assert parsed.get("overall")?.get("used_percent")?.is_number()
+        assert parsed.get("cores")?.len() == logical
+        assert parsed.get("load_average")?.get("one_minute")?.is_number()
+        assert parsed.get("warnings")?.is_array()
     }
 }

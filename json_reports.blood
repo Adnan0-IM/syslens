@@ -1,0 +1,273 @@
+/// Machine-readable JSON views of SysLens reports.
+namespace syslens
+
+@derive(std.Json, Copy)
+priv struct JsonCpuUsage {
+    used_percent: f64
+    user_percent: f64
+    system_percent: f64
+    steal_percent: f64
+    idle_percent: f64
+}
+
+@derive(std.Json, Copy)
+priv struct JsonCpuCore {
+    id: u64
+    usage: JsonCpuUsage
+}
+
+@derive(std.Json, Copy)
+priv struct JsonLoadAverage {
+    one_minute: f64
+    five_minutes: f64
+    fifteen_minutes: f64
+}
+
+@derive(std.Json)
+priv struct JsonCpuReport {
+    logical_cpus: u64
+    sample_ms: u64
+    model: Option<str>
+    overall: JsonCpuUsage
+    cores: Vec<JsonCpuCore>
+    load_average: JsonLoadAverage
+    warnings: Vec<str>
+}
+
+@derive(std.Json, Copy)
+priv struct JsonMemoryReport {
+    total_bytes: u64
+    available_bytes: u64
+    used_bytes: u64
+    swap_total_bytes: u64
+    swap_used_bytes: u64
+    available_estimated: bool
+}
+
+@derive(std.Json)
+priv struct JsonFilesystem {
+    mount_point: str
+    fs_type: str
+    source: str
+    total_bytes: u64
+    used_bytes: u64
+    available_bytes: u64
+    used_percent: f64
+}
+
+@derive(std.Json)
+priv struct JsonDiskReport {
+    filesystems: Vec<JsonFilesystem>
+    warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct JsonProcessSummary {
+    pid: u64
+    ppid: u64
+    uid: u64
+    state: str
+    name: str
+    cpu_percent: f64
+    rss_bytes: u64
+    elapsed_seconds: u64
+    started_at: str
+}
+
+@derive(std.Json)
+priv struct JsonProcessReport {
+    sample_ms: u64
+    processes: Vec<JsonProcessSummary>
+    warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct JsonProcessDetail {
+    sample_ms: u64
+    pid: u64
+    ppid: u64
+    uid: u64
+    gid: u64
+    state: str
+    name: str
+    threads: u64
+    cpu_percent: f64
+    rss_bytes: u64
+    vm_size_bytes: u64
+    elapsed_seconds: u64
+    started_at: str
+    command_line: str
+    exe: Option<str>
+    cwd: Option<str>
+    open_fds: Option<u64>
+}
+
+priv fn percent_from_pm(value: u64) -> f64 {
+    value.to_f64() / 10.0
+}
+
+priv fn average_from_hundredths(value: u64) -> f64 {
+    value.to_f64() / 100.0
+}
+
+priv fn json_cpu_usage(usage: CpuUsage) -> JsonCpuUsage {
+    JsonCpuUsage {
+        used_percent: percent_from_pm(usage.used_pm),
+        user_percent: percent_from_pm(usage.user_pm),
+        system_percent: percent_from_pm(usage.system_pm),
+        steal_percent: percent_from_pm(usage.steal_pm),
+        idle_percent: percent_from_pm(usage.idle_pm),
+    }
+}
+
+priv fn encode_json<T: std.Json>(value: T) -> str {
+    let out = std.json.encode(value)
+    out.push("\n")
+    out
+}
+
+/// JSON report for CPU utilization, cores, load averages, model, and warnings.
+pub fn render_cpu_json(move report: CpuReport) -> str {
+    let CpuReport {
+        logical_cpus,
+        overall,
+        cores,
+        warnings,
+        load,
+        model,
+        interval_ms,
+    } = report
+    let core_views: Vec<JsonCpuCore> = []
+    for core in cores {
+        core_views.push(JsonCpuCore { id: core.id, usage: json_cpu_usage(core.usage) })
+    }
+    let view = JsonCpuReport {
+        logical_cpus,
+        sample_ms: interval_ms,
+        model,
+        overall: json_cpu_usage(overall),
+        cores: core_views,
+        load_average: JsonLoadAverage {
+            one_minute: average_from_hundredths(load.one),
+            five_minutes: average_from_hundredths(load.five),
+            fifteen_minutes: average_from_hundredths(load.fifteen),
+        },
+        warnings,
+    }
+    encode_json(view)
+}
+
+/// JSON report for memory totals and swap.
+pub fn render_memory_json(info: MemoryInfo) -> str {
+    let MemoryInfo {
+        total_bytes,
+        available_bytes,
+        used_bytes,
+        swap_total_bytes,
+        swap_used_bytes,
+        available_estimated,
+    } = info
+    encode_json(JsonMemoryReport {
+        total_bytes,
+        available_bytes,
+        used_bytes,
+        swap_total_bytes,
+        swap_used_bytes,
+        available_estimated,
+    })
+}
+
+priv fn optional_path_json(path: Option<str>) -> Option<str> {
+    match path {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+}
+
+priv fn json_text(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => display_bytes(bytes),
+    }
+}
+
+/// JSON report for mounted filesystem capacities.
+pub fn render_disk_json(move report: DiskReport) -> str {
+    let DiskReport { entries, warnings } = report
+    let filesystems: Vec<JsonFilesystem> = []
+    for entry in move entries {
+        filesystems.push(JsonFilesystem {
+            mount_point: json_text(entry.mount_point.view_of()),
+            fs_type: json_text(entry.fs_type.view_of()),
+            source: json_text(entry.source.view_of()),
+            total_bytes: entry.usage.total_bytes,
+            used_bytes: entry.usage.used_bytes,
+            available_bytes: entry.usage.available_bytes,
+            used_percent: percent_from_pm(usage_permille(entry.usage)),
+        })
+    }
+    encode_json(JsonDiskReport { filesystems, warnings })
+}
+
+/// JSON report for a sampled process listing.
+pub fn render_processes_json(move report: ProcessReport, sample_ms: u64) -> str {
+    let ProcessReport { processes, warnings } = report
+    let rows: Vec<JsonProcessSummary> = []
+    for process in move processes {
+        rows.push(JsonProcessSummary {
+            pid: process.pid,
+            ppid: process.ppid,
+            uid: process.uid,
+            state: state_text(process.state),
+            name: process.name,
+            cpu_percent: percent_from_pm(process.cpu_pm),
+            rss_bytes: process.rss_bytes,
+            elapsed_seconds: process.elapsed_secs,
+            started_at: format_start_time(process.started_epoch_secs),
+        })
+    }
+    encode_json(JsonProcessReport { sample_ms, processes: rows, warnings })
+}
+
+/// JSON detail report for one sampled process.
+pub fn render_process_json(move detail: ProcessDetail, sample_ms: u64) -> str {
+    let ProcessDetail {
+        pid,
+        ppid,
+        state,
+        name,
+        threads,
+        uid,
+        gid,
+        vm_size_bytes,
+        vm_rss_bytes,
+        command_line,
+        exe,
+        cwd,
+        open_fds,
+        cpu_pm,
+        elapsed_secs,
+        started_epoch_secs,
+    } = detail
+    let view = JsonProcessDetail {
+        sample_ms,
+        pid,
+        ppid,
+        uid,
+        gid,
+        state: state_text(state),
+        name,
+        threads,
+        cpu_percent: percent_from_pm(cpu_pm),
+        rss_bytes: vm_rss_bytes,
+        vm_size_bytes,
+        elapsed_seconds: elapsed_secs,
+        started_at: format_start_time(started_epoch_secs),
+        command_line: display_command_line(command_line),
+        exe: optional_path_json(exe),
+        cwd: optional_path_json(cwd),
+        open_fds,
+    }
+    encode_json(view)
+}
