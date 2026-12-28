@@ -1,0 +1,71 @@
+namespace syslens
+
+priv fn statvfs_words(bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64) -> [u64; 32] {
+    let words: [u64; 32] = [0; 32]
+    words[0] = bsize
+    words[1] = frsize
+    words[2] = blocks
+    words[3] = bfree
+    words[4] = bavail
+    words
+}
+
+priv fn read_fs_usage_text(path: str) -> FsUsage needs { StatvfsSys } fails { FsUsageError } {
+    let bytes: [u8] = path
+    read_fs_usage_bytes(bytes, path)?
+}
+
+priv fn statvfs_error(words: [u64; 32]) -> FsUsageError {
+    try {
+        let _ = usage_from_statvfs(words, "/mnt/test")?
+        FsUsageError { message: "expected usage_from_statvfs to fail" }
+    } catch {
+        e => e
+    }
+}
+
+test "statvfs bytes use the fragment size and distinguish free from available blocks" {
+    let words = statvfs_words(4096, 4096, 1000, 400, 300)
+    let usage = usage_from_statvfs(words, "/mnt/test")?
+    assert usage.total_bytes == 4_096_000
+    assert usage.used_bytes == 600 * 4096
+    assert usage.available_bytes == 300 * 4096
+}
+
+test "statvfs falls back to the block size when the fragment size is zero" {
+    let words = statvfs_words(2048, 0, 10, 5, 5)
+    let usage = usage_from_statvfs(words, "/mnt/test")?
+    assert usage.total_bytes == 20_480 && usage.used_bytes == 10_240 && usage.available_bytes == 10_240
+}
+
+test "statvfs rejects inconsistent zero and overflowing words" {
+    assert statvfs_error(statvfs_words(0, 0, 10, 5, 5)).message.contains("zero block size")
+    assert statvfs_error(statvfs_words(4096, 4096, 10, 11, 5)).message.contains("more free blocks")
+    assert statvfs_error(statvfs_words(4096, 4096, 10, 5, 6)).message.contains("more available blocks")
+    assert statvfs_error(statvfs_words(4096, 4096, std.u64.MAX, 0, 0)).message.contains("size overflows")
+    assert statvfs_error(statvfs_words(4096, 4096, 10, 10, 11)).message.contains("more available blocks")
+}
+
+@target(os: "linux")
+test "statvfs live query reports consistent capacity for the root filesystem" {
+    provide { StatvfsSys } {
+        let usage = read_fs_usage_text("/")?
+        assert usage.total_bytes > 0
+        assert usage.used_bytes <= usage.total_bytes
+        assert usage.available_bytes <= usage.total_bytes - usage.used_bytes
+    }
+}
+
+@target(os: "linux")
+test "statvfs live query names a missing path" {
+    provide { StatvfsSys } {
+        let e = try {
+            let _ = read_fs_usage_text("/syslens/definitely/not/a/real/path")?
+            FsUsageError { message: "expected read_fs_usage_text to fail" }
+        } catch {
+            e => e
+        }
+        assert e.message.contains("/syslens/definitely/not/a/real/path")
+        assert e.message.contains("statvfs failed")
+    }
+}

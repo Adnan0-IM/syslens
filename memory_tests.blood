@@ -1,0 +1,125 @@
+namespace syslens
+
+priv fn mem_error(text: str) -> MemoryError {
+    try {
+        let _ = parse_meminfo(text)?
+        MemoryError { source: "", line: 0, message: "expected parse_meminfo to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn read_memory_error() -> MemoryError needs { std.sys.Fs } {
+    try {
+        let _ = read_memory()?
+        MemoryError { source: "", line: 0, message: "expected read_memory to fail" }
+    } catch {
+        e => e
+    }
+}
+
+test "meminfo parses totals, available memory, and swap" {
+    let text = "MemTotal:       16384000 kB\n"
+    text.push("MemFree:         1024000 kB\n")
+    text.push("MemAvailable:    8192000 kB\n")
+    text.push("Buffers:          100000 kB\n")
+    text.push("Cached:          4000000 kB\n")
+    text.push("SwapTotal:       2048000 kB\n")
+    text.push("SwapFree:        1024000 kB\n")
+    let info = parse_meminfo(text)?
+    assert info.total_bytes == 16_777_216_000
+    assert info.available_bytes == 8_388_608_000
+    assert info.used_bytes == 8_388_608_000
+    assert info.swap_total_bytes == 2_097_152_000
+    assert info.swap_used_bytes == 1_048_576_000
+    assert !info.available_estimated
+}
+
+test "meminfo falls back to the conventional available estimate and marks it" {
+    let text = "MemTotal: 1000 kB\n"
+    text.push("MemFree: 100 kB\n")
+    text.push("Buffers: 20 kB\n")
+    text.push("Cached: 300 kB\n")
+    text.push("SReclaimable: 50 kB\n")
+    text.push("Shmem: 30 kB\n")
+    let info = parse_meminfo(text)?
+    assert info.available_bytes == 440 * 1024
+    assert info.used_bytes == 560 * 1024
+    assert info.available_estimated
+    assert info.swap_total_bytes == 0 && info.swap_used_bytes == 0
+}
+
+test "meminfo clamps estimates and clamps available to total" {
+    let over = parse_meminfo("MemTotal: 10 kB\nMemAvailable: 20 kB\n")?
+    assert over.available_bytes == 10 * 1024 && over.used_bytes == 0
+    let estimate = parse_meminfo("MemTotal: 10 kB\nMemFree: 20 kB\nCached: 5 kB\n")?
+    assert estimate.available_bytes == 10 * 1024
+    let odd_swap = parse_meminfo("MemTotal: 10 kB\nMemAvailable: 5 kB\nSwapTotal: 2 kB\nSwapFree: 9 kB\n")?
+    assert odd_swap.swap_used_bytes == 0
+}
+
+test "meminfo accepts no-unit counters and ignores unknown fields" {
+    let text = "MemTotal: 2 kB\nMemAvailable: 1 kB\nHugePages_Total: 0\nUnknownFuture: 42 kB\n"
+    let info = parse_meminfo(text)?
+    assert info.total_bytes == 2048 && info.available_bytes == 1024
+}
+
+test "meminfo rejects malformed input with a line number" {
+    let e = mem_error("MemTotal: 1 kB\nbroken line\nMemAvailable: 1 kB\n")
+    assert e.line == 2
+    assert e.message.contains("expected 'Key: value'")
+
+    let e = mem_error("MemTotal: lots kB\nMemAvailable: 1 kB\n")
+    assert e.line == 1
+    assert e.message.contains("invalid number for MemTotal")
+
+    let e = mem_error("MemTotal: 1 MB\nMemAvailable: 1 kB\n")
+    assert e.line == 1
+    assert e.message.contains("unsupported unit for MemTotal")
+
+    let e = mem_error("MemTotal: 18446744073709551615 kB\nMemAvailable: 1 kB\n")
+    assert e.line == 1
+    assert e.message.contains("overflows bytes")
+
+    let e = mem_error("MemAvailable: 10 kB\n")
+    assert e.line == 0
+    assert e.message.contains("missing required field MemTotal")
+
+    let e = mem_error("MemTotal: 10 kB\n")
+    assert e.line == 0
+    assert e.message.contains("missing MemAvailable and MemFree")
+
+    let e = mem_error("MemTotal: \nMemAvailable: 1 kB\n")
+    assert e.line == 1
+    assert e.message.contains("invalid value for MemTotal")
+
+    let e = mem_error(": 1 kB\nMemTotal: 2 kB\nMemAvailable: 1 kB\n")
+    assert e.line == 1
+    assert e.message.contains("empty field name")
+}
+
+test "meminfo render labels the fallback estimate" {
+    let text = "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n"
+    let info = parse_meminfo(text)?
+    let rendered = render_memory(info)
+    assert rendered == "Memory  1.0 GiB total   512.0 MiB used   512.0 MiB available\nSwap    0 B total   0 B used\n"
+    let estimated = parse_meminfo("MemTotal: 2048 kB\nMemFree: 1024 kB\n")?
+    assert render_memory(estimated).starts_with("Memory (available estimated)  ")
+}
+
+test "read_memory reads /proc/meminfo through the active filesystem" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 100 kB\nMemAvailable: 40 kB\n")?
+        let info = read_memory()?
+        assert info.total_bytes == 102_400 && info.used_bytes == 61_440
+    }
+}
+
+test "read_memory names a missing proc file usefully" {
+    provide { std.sys.MemFs } {
+        let e = read_memory_error()
+        assert e.source == "/proc/meminfo" && e.line == 0
+        assert e.message.contains("cannot read /proc/meminfo")
+    }
+}

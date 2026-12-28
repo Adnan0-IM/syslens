@@ -1,0 +1,333 @@
+/// Linux mount-table parsing and filesystem capacity reporting.
+namespace syslens
+
+const MOUNTINFO_PATH: str = "/proc/self/mountinfo"
+const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// One mount after octal-unescaping. Paths and sources stay as bytes because Linux
+/// pathnames need not be valid UTF-8; use [[display_bytes]] before printing them.
+@derive(Eq)
+pub struct MountEntry {
+    pub mount_point: Vec<u8>
+    pub fs_type: Vec<u8>
+    pub source: Vec<u8>
+}
+
+@derive(Eq)
+pub struct DiskEntry {
+    pub mount_point: Vec<u8>
+    pub fs_type: Vec<u8>
+    pub source: Vec<u8>
+    pub usage: FsUsage
+}
+
+@derive(Eq)
+pub struct DiskReport {
+    pub entries: Vec<DiskEntry>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq)
+pub struct DiskError {
+    pub source: str
+    pub line: u64
+    pub message: str
+}
+
+/// A message suitable for the program's error prefix.
+pub fn DiskError.detail(e: DiskError) -> str {
+    if e.line > 0 {
+        "${e.message} (${e.source}:${e.line})"
+    } else {
+        "${e.message} (${e.source})"
+    }
+}
+
+priv fn disk_fail_at(source: str, line: u64, message: str) -> DiskError {
+    DiskError { source: source.clone(), line, message: message.clone() }
+}
+
+/// Render arbitrary pathname bytes for a single-line report. Printable ASCII is
+/// kept, backslash is doubled, and every control or non-ASCII byte becomes `\xNN`.
+pub fn display_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= ' ' && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\x")
+            out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+            out.push_byte(HEX_DIGITS[(b & 15).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn field_ranges(line: [u8]) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line[i] == ' ' || line[i] == '\t') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && line[i] != ' ' && line[i] != '\t' {
+            i += 1
+        }
+        ranges.push((start, i))
+    }
+    ranges
+}
+
+priv fn find_mount_separator(line: [u8]) -> Option<u64> {
+    if line.len() < 3 {
+        return .None
+    }
+    for i in 0..(line.len() - 2) {
+        if line[i] == ' ' && line[i + 1] == '-' && line[i + 2] == ' ' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Decode the kernel's three-digit octal escapes (`\040` for space, and so on).
+/// A NUL byte, an out-of-range escape, or a malformed backslash is rejected.
+priv fn unescape_field(raw: [u8], line: u64) -> Vec<u8> fails { DiskError } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '\\' {
+            if i + 4 > raw.len() {
+                fail disk_fail_at(MOUNTINFO_PATH, line, "truncated octal escape in mount field")
+            }
+            let a = raw[i + 1]
+            let b = raw[i + 2]
+            let d = raw[i + 3]
+            if a < '0' || a > '7' || b < '0' || b > '7' || d < '0' || d > '7' {
+                fail disk_fail_at(MOUNTINFO_PATH, line, "invalid octal escape in mount field")
+            }
+            let value: u64 = (a - '0').to_u64() * 64 + (b - '0').to_u64() * 8 + (d - '0').to_u64()
+            if value == 0 {
+                fail disk_fail_at(MOUNTINFO_PATH, line, "mount field contains a NUL byte")
+            }
+            if value > 255 {
+                fail disk_fail_at(MOUNTINFO_PATH, line, "octal escape in mount field is above 255")
+            }
+            out.push(value.to_u8())
+            i += 4
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn parse_mount_line(line: [u8], line_number: u64, mut out: Vec<MountEntry>) fails { DiskError } {
+    let Some(separator) = find_mount_separator(line) else {
+        fail disk_fail_at(MOUNTINFO_PATH, line_number, "expected mount options followed by ' - '")
+    }
+    let left = line[0..separator]
+    let right = line[separator + 3..]
+    let left_fields = field_ranges(left)
+    let right_fields = field_ranges(right)
+    if left_fields.len() < 5 {
+        fail disk_fail_at(MOUNTINFO_PATH, line_number, "expected at least five fields before ' - '")
+    }
+    if right_fields.len() < 2 {
+        fail disk_fail_at(MOUNTINFO_PATH, line_number, "expected filesystem type and source after ' - '")
+    }
+    let mount_range = left_fields[4]
+    let type_range = right_fields[0]
+    let source_range = right_fields[1]
+    let mount_point = unescape_field(left[mount_range.0..mount_range.1], line_number)?
+    if mount_point.len() == 0 || mount_point[0] != '/' {
+        fail disk_fail_at(MOUNTINFO_PATH, line_number, "mount point must be an absolute path")
+    }
+    let fs_type = unescape_field(right[type_range.0..type_range.1], line_number)?
+    if fs_type.len() == 0 {
+        fail disk_fail_at(MOUNTINFO_PATH, line_number, "empty filesystem type")
+    }
+    let source = unescape_field(right[source_range.0..source_range.1], line_number)?
+    out.push(MountEntry { mount_point, fs_type, source })
+}
+
+/// Parse `/proc/self/mountinfo`-format bytes. Blank lines are skipped. Each
+/// non-empty line must contain the variable prefix, the ` - ` separator, and at
+/// least the mount point, filesystem type, and source fields.
+pub fn parse_mountinfo(text: [u8]) -> Vec<MountEntry> fails { DiskError } {
+    let out: Vec<MountEntry> = []
+    let start: u64 = 0
+    let line_number: u64 = 1
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '\n' {
+            if i > start {
+                parse_mount_line(text[start..i], line_number, mut out)?
+            }
+            start = i + 1
+            line_number += 1
+        }
+        i += 1
+    }
+    if start < text.len() {
+        parse_mount_line(text[start..], line_number, mut out)?
+    }
+    out
+}
+
+priv fn bytes_are_text(bytes: [u8], text: str) -> bool {
+    if bytes.len() != text.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Kernel or synthetic filesystems that do not represent storage a user manages.
+/// `tmpfs` and `overlay` are intentionally not in this list.
+pub fn is_pseudo_fs(fs_type: [u8]) -> bool {
+    bytes_are_text(fs_type, "proc")
+        || bytes_are_text(fs_type, "sysfs")
+        || bytes_are_text(fs_type, "devtmpfs")
+        || bytes_are_text(fs_type, "devpts")
+        || bytes_are_text(fs_type, "cgroup")
+        || bytes_are_text(fs_type, "cgroup2")
+        || bytes_are_text(fs_type, "pstore")
+        || bytes_are_text(fs_type, "securityfs")
+        || bytes_are_text(fs_type, "debugfs")
+        || bytes_are_text(fs_type, "tracefs")
+        || bytes_are_text(fs_type, "configfs")
+        || bytes_are_text(fs_type, "fusectl")
+        || bytes_are_text(fs_type, "mqueue")
+        || bytes_are_text(fs_type, "hugetlbfs")
+        || bytes_are_text(fs_type, "autofs")
+        || bytes_are_text(fs_type, "binfmt_misc")
+        || bytes_are_text(fs_type, "rpc_pipefs")
+        || bytes_are_text(fs_type, "nsfs")
+        || bytes_are_text(fs_type, "bpf")
+        || bytes_are_text(fs_type, "efivarfs")
+}
+
+/// Used fraction with reserved blocks excluded from the denominator, matching
+/// the ordinary `df` definition: `used / (used + available)`.
+pub fn usage_permille(usage: FsUsage) -> u64 {
+    permille(usage.used_bytes, usage.used_bytes.saturating_add(usage.available_bytes))
+}
+
+/// Read the current mount namespace's mount table as raw bytes.
+pub fn read_mountinfo() -> Vec<MountEntry> needs { std.sys.Fs } fails { DiskError } {
+    let bytes = try {
+        std.sys.Fs.read(MOUNTINFO_PATH)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail disk_fail_at(MOUNTINFO_PATH, 0, "cannot read $MOUNTINFO_PATH: $kind"),
+    }
+    parse_mountinfo(bytes)?
+}
+
+/// Read mounts, skip known pseudo-filesystems, and query each remaining mount
+/// with `statvfs`. A failed query becomes a warning so other rows still appear.
+pub fn collect_disk() -> DiskReport needs { std.sys.Fs, StatvfsSys } fails { DiskError } {
+    let mounts = read_mountinfo()?
+    let entries: Vec<DiskEntry> = []
+    let warnings: Vec<str> = []
+    for mount in move mounts {
+        if is_pseudo_fs(mount.fs_type) {
+            continue
+        }
+        let label = display_bytes(mount.mount_point)
+        let measured: Option<FsUsage> = try {
+            .Some(read_fs_usage_bytes(mount.mount_point.view_of(), label)?)
+        } catch {
+            e => {
+                warnings.push(e.message)
+                .None
+            }
+        }
+        if measured is .Some(usage) {
+            entries.push(DiskEntry {
+                mount_point: mount.mount_point,
+                fs_type: mount.fs_type,
+                source: mount.source,
+                usage,
+            })
+        }
+    }
+    DiskReport { entries, warnings }
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    let out: str = ""
+    if text.len() < width {
+        for _ in 0..(width - text.len()) {
+            out.push(" ")
+        }
+    }
+    out.push(text)
+    out
+}
+
+/// Stable, plain-text table of mounted filesystem capacity.
+pub fn render_disk(report: DiskReport) -> str {
+    if report.entries.len() == 0 {
+        return "No matching mounted filesystems.\n"
+    }
+    let headers: [str; 7] = ["MOUNT", "TYPE", "SIZE", "USED", "AVAIL", "USE%", "SOURCE"]
+    let widths: [u64; 6] = [5, 4, 4, 4, 5, 4]
+    for entry in report.entries {
+        widths[0] = std.num.max(widths[0], display_bytes(entry.mount_point).len())
+        widths[1] = std.num.max(widths[1], display_bytes(entry.fs_type).len())
+        widths[2] = std.num.max(widths[2], human_bytes(entry.usage.total_bytes).len())
+        widths[3] = std.num.max(widths[3], human_bytes(entry.usage.used_bytes).len())
+        widths[4] = std.num.max(widths[4], human_bytes(entry.usage.available_bytes).len())
+        widths[5] = std.num.max(widths[5], show_permille(usage_permille(entry.usage)).len())
+    }
+    let out: str = ""
+    for i in 0..6 {
+        if i == 0 || i == 1 {
+            out.push(pad_right(headers[i], widths[i]))
+        } else {
+            out.push(pad_left(headers[i], widths[i]))
+        }
+        out.push("  ")
+    }
+    out.push(headers[6])
+    out.push("\n")
+    for entry in report.entries {
+        out.push(pad_right(display_bytes(entry.mount_point), widths[0]))
+        out.push("  ")
+        out.push(pad_right(display_bytes(entry.fs_type), widths[1]))
+        out.push("  ")
+        out.push(pad_left(human_bytes(entry.usage.total_bytes), widths[2]))
+        out.push("  ")
+        out.push(pad_left(human_bytes(entry.usage.used_bytes), widths[3]))
+        out.push("  ")
+        out.push(pad_left(human_bytes(entry.usage.available_bytes), widths[4]))
+        out.push("  ")
+        out.push(pad_left(show_permille(usage_permille(entry.usage)), widths[5]))
+        out.push("  ")
+        out.push(display_bytes(entry.source))
+        out.push("\n")
+    }
+    out
+}

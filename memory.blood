@@ -1,0 +1,174 @@
+/// Parser for Linux `/proc/meminfo`.
+namespace syslens
+
+const MEMINFO_PATH: str = "/proc/meminfo"
+
+/// Memory totals in bytes. `available_estimated` is true when the kernel did not
+/// provide `MemAvailable` and the conventional free-page estimate was used instead.
+@derive(Copy, Eq)
+pub struct MemoryInfo {
+    pub total_bytes: u64
+    pub available_bytes: u64
+    pub used_bytes: u64
+    pub swap_total_bytes: u64
+    pub swap_used_bytes: u64
+    pub available_estimated: bool
+}
+
+@derive(Eq)
+pub struct MemoryError {
+    pub source: str
+    pub line: u64
+    pub message: str
+}
+
+/// A message suitable for the program's error prefix.
+pub fn MemoryError.detail(e: MemoryError) -> str {
+    if e.line > 0 {
+        "${e.message} (${e.source}:${e.line})"
+    } else {
+        "${e.message} (${e.source})"
+    }
+}
+
+priv fn mem_fail_at(source: str, line: u64, message: str) -> MemoryError {
+    MemoryError { source: source.clone(), line, message: message.clone() }
+}
+
+priv fn mem_find_colon(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_kib_value(line_number: u64, key: str, value: str) -> u64 fails { MemoryError } {
+    let parts = value.split_whitespace()
+    if parts.len() == 0 || parts.len() > 2 {
+        fail mem_fail_at(MEMINFO_PATH, line_number, "invalid value for $key: expected '<number> [kB]'")
+    }
+    let number: u64 = try {
+        std.num.parse_u64(parts[0])?
+    } catch {
+        std.Malformed {} => fail mem_fail_at(MEMINFO_PATH, line_number, "invalid number for $key: '${parts[0]}'"),
+        std.Overflow {} => fail mem_fail_at(MEMINFO_PATH, line_number, "number for $key is too large"),
+    }
+    if parts.len() == 2 && parts[1] != "kB" {
+        fail mem_fail_at(MEMINFO_PATH, line_number, "unsupported unit for $key: '${parts[1]}' (expected kB)")
+    }
+    try {
+        std.u64.checked_mul(number, 1024)?
+    } catch {
+        std.Overflow {} => fail mem_fail_at(MEMINFO_PATH, line_number, "value for $key overflows bytes"),
+    }
+}
+
+/// Parse `/proc/meminfo` text. `MemTotal` and either `MemAvailable` or `MemFree` are
+/// required; swap is optional and reported as zero when absent. Unknown fields are
+/// syntax-checked and ignored.
+pub fn parse_meminfo(text: str) -> MemoryInfo fails { MemoryError } {
+    let total: Option<u64> = .None
+    let free: Option<u64> = .None
+    let available: Option<u64> = .None
+    let buffers: Option<u64> = .None
+    let cached: Option<u64> = .None
+    let sreclaimable: Option<u64> = .None
+    let shmem: Option<u64> = .None
+    let swap_total: Option<u64> = .None
+    let swap_free: Option<u64> = .None
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let line_number = i + 1
+        let Some(colon) = mem_find_colon(line) else {
+            fail mem_fail_at(MEMINFO_PATH, line_number, "expected 'Key: value'")
+        }
+        let key = line[0..colon].trim()
+        if key.is_empty() {
+            fail mem_fail_at(MEMINFO_PATH, line_number, "empty field name")
+        }
+        let value = line[colon + 1..].trim()
+        let bytes = parse_kib_value(line_number, key, value)?
+        if key == "MemTotal" {
+            total = .Some(bytes)
+        } else if key == "MemFree" {
+            free = .Some(bytes)
+        } else if key == "MemAvailable" {
+            available = .Some(bytes)
+        } else if key == "Buffers" {
+            buffers = .Some(bytes)
+        } else if key == "Cached" {
+            cached = .Some(bytes)
+        } else if key == "SReclaimable" {
+            sreclaimable = .Some(bytes)
+        } else if key == "Shmem" {
+            shmem = .Some(bytes)
+        } else if key == "SwapTotal" {
+            swap_total = .Some(bytes)
+        } else if key == "SwapFree" {
+            swap_free = .Some(bytes)
+        }
+    }
+
+    let Some(total_bytes) = total else {
+        fail mem_fail_at(MEMINFO_PATH, 0, "missing required field MemTotal")
+    }
+
+    let available_estimated = available.is_none()
+    let available_bytes: u64 = if available is .Some(a) {
+        std.num.min(a, total_bytes)
+    } else {
+        let Some(free_bytes) = free else {
+            fail mem_fail_at(MEMINFO_PATH, 0, "missing MemAvailable and MemFree; cannot estimate available memory")
+        }
+        let estimate = free_bytes
+            .saturating_add(buffers ?? 0)
+            .saturating_add(cached ?? 0)
+            .saturating_add(sreclaimable ?? 0)
+            .saturating_sub(shmem ?? 0)
+        std.num.min(estimate, total_bytes)
+    }
+
+    let swap_total_bytes = swap_total ?? 0
+    let swap_free_bytes = std.num.min(swap_free ?? 0, swap_total_bytes)
+    MemoryInfo {
+        total_bytes,
+        available_bytes,
+        used_bytes: total_bytes - available_bytes,
+        swap_total_bytes,
+        swap_used_bytes: swap_total_bytes - swap_free_bytes,
+        available_estimated,
+    }
+}
+
+/// Read and parse this host's `/proc/meminfo`.
+pub fn read_memory() -> MemoryInfo needs { std.sys.Fs } fails { MemoryError } {
+    let text = try {
+        std.sys.Fs.read_text(MEMINFO_PATH)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail mem_fail_at(MEMINFO_PATH, 0, "cannot read $MEMINFO_PATH: $kind"),
+        std.Malformed { .. } => fail mem_fail_at(MEMINFO_PATH, 0, "$MEMINFO_PATH is not valid UTF-8"),
+    }
+    parse_meminfo(text)?
+}
+
+/// Stable, plain-text memory report.
+pub fn render_memory(info: MemoryInfo) -> str {
+    let out: str = ""
+    if info.available_estimated {
+        out.push("Memory (available estimated)  ")
+    } else {
+        out.push("Memory  ")
+    }
+    out.push("${human_bytes(info.total_bytes)} total   ")
+    out.push("${human_bytes(info.used_bytes)} used   ")
+    out.push("${human_bytes(info.available_bytes)} available\n")
+    out.push("Swap    ${human_bytes(info.swap_total_bytes)} total   ")
+    out.push("${human_bytes(info.swap_used_bytes)} used\n")
+    out
+}

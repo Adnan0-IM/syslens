@@ -1,0 +1,91 @@
+/// Command-line shape and command execution for SysLens.
+namespace syslens
+
+@derive(cli.Command, Copy)
+@cli.Command(name: "syslens", about: "Inspect CPU, memory, and filesystem usage on Linux", version: "0.1.0")
+pub enum Command {
+    @cli.Command(help: "Report CPU utilization sampled over an interval")
+    Cpu {
+        @cli.Command(long: "sample-ms", help: "Sampling interval in milliseconds (50-60000)", default: "250")
+        sample_ms: u64,
+    },
+    @cli.Command(help: "Report memory and swap usage")
+    Memory,
+    @cli.Command(help: "Report mounted filesystem capacity")
+    Disk,
+}
+
+pub const VERSION: str = "syslens 0.1.0"
+pub const PROGRAM: str = "syslens"
+
+/// Execute one parsed command. Operational failures are reported on standard error
+/// and produce exit code 1; success produces 0.
+pub fn run_command(cmd: Command) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, StatvfsSys } {
+    match cmd {
+        Command.Cpu { sample_ms } => run_cpu_command(sample_ms),
+        Command.Memory => run_memory_command(),
+        Command.Disk => run_disk_command(),
+    }
+}
+
+priv fn report_error(detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("syslens: error: $detail")
+}
+
+priv fn report_warning(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("syslens: warning: $text")
+}
+
+priv fn emit_report(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        e => {
+            report_error("cannot write output: $e")
+            1
+        }
+    }
+}
+
+priv fn run_cpu_command(sample_ms: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let report = try {
+        read_cpu(sample_ms)?
+    } catch {
+        e => {
+            report_error(e.detail())
+            return 1
+        }
+    }
+    for warning in report.warnings {
+        report_warning(warning)
+    }
+    emit_report(render_cpu(report))
+}
+
+priv fn run_memory_command() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let info = try {
+        read_memory()?
+    } catch {
+        e => {
+            report_error(e.detail())
+            return 1
+        }
+    }
+    emit_report(render_memory(info))
+}
+
+priv fn run_disk_command() -> u8 needs { std.sys.Stdio, std.sys.Fs, StatvfsSys } {
+    let report = try {
+        collect_disk()?
+    } catch {
+        e => {
+            report_error(e.detail())
+            return 1
+        }
+    }
+    for warning in report.warnings {
+        report_warning(warning)
+    }
+    emit_report(render_disk(report))
+}

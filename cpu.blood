@@ -1,0 +1,425 @@
+/// Linux `/proc/stat` and `/proc/loadavg` parsing and CPU utilization calculation.
+namespace syslens
+
+const STAT_PATH: str = "/proc/stat"
+const LOADAVG_PATH: str = "/proc/loadavg"
+const CPUINFO_PATH: str = "/proc/cpuinfo"
+
+/// The cumulative counters Linux reports for one CPU. `user` already includes
+/// guest time and `nice` already includes guest-nice time, so those extra columns
+/// are intentionally not stored.
+@derive(Copy, Eq)
+pub struct CpuCounters {
+    pub user: u64
+    pub nice: u64
+    pub system: u64
+    pub idle: u64
+    pub iowait: u64
+    pub irq: u64
+    pub softirq: u64
+    pub steal: u64
+}
+
+@derive(Eq)
+pub struct CpuCore {
+    pub id: u64
+    pub counters: CpuCounters
+}
+
+@derive(Eq)
+pub struct CpuSample {
+    pub overall: CpuCounters
+    pub cores: Vec<CpuCore>
+}
+
+/// Utilization over one sampling interval, as tenths of a percent.
+@derive(Copy, Eq)
+pub struct CpuUsage {
+    pub used_pm: u64
+    pub user_pm: u64
+    pub system_pm: u64
+    pub steal_pm: u64
+    pub idle_pm: u64
+}
+
+@derive(Copy, Eq)
+pub struct CoreUsage {
+    pub id: u64
+    pub usage: CpuUsage
+}
+
+@derive(Eq)
+pub struct CpuComparison {
+    pub overall: CpuUsage
+    pub cores: Vec<CoreUsage>
+    pub warnings: Vec<str>
+}
+
+/// Load averages in hundredths (`0.42` is `42`).
+@derive(Copy, Eq)
+pub struct LoadAverage {
+    pub one: u64
+    pub five: u64
+    pub fifteen: u64
+}
+
+@derive(Eq)
+pub struct CpuReport {
+    pub logical_cpus: u64
+    pub overall: CpuUsage
+    pub cores: Vec<CoreUsage>
+    pub warnings: Vec<str>
+    pub load: LoadAverage
+    pub model: Option<str>
+    pub interval_ms: u64
+}
+
+@derive(Eq)
+pub struct CpuError {
+    pub source: str
+    pub line: u64
+    pub message: str
+}
+
+/// A message suitable for the program's error prefix.
+pub fn CpuError.detail(e: CpuError) -> str {
+    if e.line > 0 {
+        "${e.message} (${e.source}:${e.line})"
+    } else {
+        "${e.message} (${e.source})"
+    }
+}
+
+priv fn cpu_fail_at(source: str, line: u64, message: str) -> CpuError {
+    CpuError { source: source.clone(), line, message: message.clone() }
+}
+
+priv fn cpu_find_colon(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_counter(token: str, line: u64, field: str) -> u64 fails { CpuError } {
+    try {
+        std.num.parse_u64(token)?
+    } catch {
+        std.Malformed {} => fail cpu_fail_at(STAT_PATH, line, "invalid $field counter '${token}'"),
+        std.Overflow {} => fail cpu_fail_at(STAT_PATH, line, "$field counter is too large"),
+    }
+}
+
+priv fn parse_counter_line(tokens: Vec<str>, line: u64) -> CpuCounters fails { CpuError } {
+    if tokens.len() < 5 {
+        fail cpu_fail_at(STAT_PATH, line, "CPU line needs at least four counters after its label")
+    }
+    let count = std.num.min(tokens.len() - 1, 8)
+    let values: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..count {
+        values[i] = parse_counter(tokens[i + 1], line, "CPU")?
+    }
+    CpuCounters {
+        user: values[0],
+        nice: values[1],
+        system: values[2],
+        idle: values[3],
+        iowait: values[4],
+        irq: values[5],
+        softirq: values[6],
+        steal: values[7],
+    }
+}
+
+/// Parse the CPU rows of `/proc/stat`. Other rows (`intr`, `ctxt`, `btime`, and
+/// so on) are ignored. Optional counters after `idle` default to zero.
+pub fn parse_proc_stat(text: str) -> CpuSample fails { CpuError } {
+    let overall: Option<CpuCounters> = .None
+    let cores: Vec<CpuCore> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let line_number = i + 1
+        let tokens = line.split_whitespace()
+        let label = tokens[0]
+        if label == "cpu" {
+            if overall is .Some(_) {
+                fail cpu_fail_at(STAT_PATH, line_number, "duplicate aggregate cpu row")
+            }
+            overall = .Some(parse_counter_line(tokens, line_number)?)
+        } else if label.starts_with("cpu") {
+            let suffix = label[3..]
+            let id: u64 = try {
+                std.num.parse_u64(suffix)?
+            } catch {
+                std.Malformed {} => fail cpu_fail_at(STAT_PATH, line_number, "invalid CPU label '$label'"),
+                std.Overflow {} => fail cpu_fail_at(STAT_PATH, line_number, "CPU id in '$label' is too large"),
+            }
+            for core in cores {
+                if core.id == id {
+                    fail cpu_fail_at(STAT_PATH, line_number, "duplicate cpu$id row")
+                }
+            }
+            cores.push(CpuCore { id, counters: parse_counter_line(tokens, line_number)? })
+        }
+    }
+    let Some(overall) = overall else {
+        fail cpu_fail_at(STAT_PATH, 0, "missing aggregate cpu row")
+    }
+    CpuSample { overall, cores }
+}
+
+priv fn delta_counter(old: u64, new: u64, name: str) -> u64 fails { CpuError } {
+    if new < old {
+        fail cpu_fail_at(STAT_PATH, 0, "CPU $name counter went backwards ($old to $new)")
+    }
+    new - old
+}
+
+priv fn add_counter(a: u64, b: u64, field: str) -> u64 fails { CpuError } {
+    try {
+        std.u64.checked_add(a, b)?
+    } catch {
+        std.Overflow {} => fail cpu_fail_at(STAT_PATH, 0, "CPU $field time overflows"),
+    }
+}
+
+/// Utilization between two cumulative counter readings. Every counter must be
+/// monotonic and the interval must contain at least one tick.
+pub fn usage_between(prev: CpuCounters, next: CpuCounters) -> CpuUsage fails { CpuError } {
+    let du = delta_counter(prev.user, next.user, "user")?
+    let dn = delta_counter(prev.nice, next.nice, "nice")?
+    let ds = delta_counter(prev.system, next.system, "system")?
+    let di = delta_counter(prev.idle, next.idle, "idle")?
+    let dw = delta_counter(prev.iowait, next.iowait, "iowait")?
+    let dq = delta_counter(prev.irq, next.irq, "irq")?
+    let dqi = delta_counter(prev.softirq, next.softirq, "softirq")?
+    let dst = delta_counter(prev.steal, next.steal, "steal")?
+
+    let user = add_counter(du, dn, "user")?
+    let system = add_counter(add_counter(ds, dq, "system")?, dqi, "system")?
+    let idle = add_counter(di, dw, "idle")?
+    let steal = dst
+    let total = add_counter(add_counter(add_counter(user, system, "total")?, idle, "total")?, steal, "total")?
+    if total == 0 {
+        fail cpu_fail_at(STAT_PATH, 0, "no CPU time elapsed during the sample interval")
+    }
+    let idle_pm = permille(idle, total)
+    CpuUsage {
+        used_pm: 1000 - idle_pm,
+        user_pm: permille(user, total),
+        system_pm: permille(system, total),
+        steal_pm: permille(steal, total),
+        idle_pm,
+    }
+}
+
+priv fn core_index(sample: CpuSample, id: u64) -> Option<u64> {
+    for i in 0..sample.cores.len() {
+        if sample.cores[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compare two `/proc/stat` readings. A bad or vanished individual core is
+/// omitted with a warning; a bad aggregate reading fails the whole comparison.
+pub fn compare_samples(prev: CpuSample, next: CpuSample) -> CpuComparison fails { CpuError } {
+    let overall = usage_between(prev.overall, next.overall)?
+    let cores: Vec<CoreUsage> = []
+    let warnings: Vec<str> = []
+    for core in prev.cores {
+        match core_index(next, core.id) {
+            .Some(j) => {
+                let measured: Option<CpuUsage> = try {
+                    .Some(usage_between(core.counters, next.cores[j].counters)?)
+                } catch {
+                    e => {
+                        warnings.push("cpu${core.id}: ${e.message}")
+                        .None
+                    }
+                }
+                if measured is .Some(usage) {
+                    cores.push(CoreUsage { id: core.id, usage })
+                }
+            },
+            .None => warnings.push("cpu${core.id} disappeared during the sample interval"),
+        }
+    }
+    CpuComparison { overall, cores, warnings }
+}
+
+priv fn parse_load_token(token: str, field: str) -> u64 fails { CpuError } {
+    if token.is_empty() {
+        fail cpu_fail_at(LOADAVG_PATH, 1, "empty $field load average")
+    }
+    let dot = token.len()
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c == '.' {
+            if dot < token.len() {
+                fail cpu_fail_at(LOADAVG_PATH, 1, "invalid $field load average '${token}'")
+            }
+            dot = i
+        } else if c < '0' || c > '9' {
+            fail cpu_fail_at(LOADAVG_PATH, 1, "invalid $field load average '${token}'")
+        }
+    }
+    if dot == 0 || (dot < token.len() && dot + 1 == token.len()) {
+        fail cpu_fail_at(LOADAVG_PATH, 1, "invalid $field load average '${token}'")
+    }
+    let whole: u64 = try {
+        std.num.parse_u64(token[0..dot])?
+    } catch {
+        std.Malformed {} => fail cpu_fail_at(LOADAVG_PATH, 1, "invalid $field load average '${token}'"),
+        std.Overflow {} => fail cpu_fail_at(LOADAVG_PATH, 1, "$field load average is too large"),
+    }
+    let frac: u64 = if dot < token.len() {
+        let first: u64 = (token.byte(dot + 1) - '0').to_u64()
+        if dot + 2 < token.len() {
+            let second: u64 = (token.byte(dot + 2) - '0').to_u64()
+            first * 10 + second
+        } else {
+            first * 10
+        }
+    } else {
+        0
+    }
+    try {
+        std.u64.checked_add(std.u64.checked_mul(whole, 100)?, frac)?
+    } catch {
+        std.Overflow {} => fail cpu_fail_at(LOADAVG_PATH, 1, "$field load average is too large"),
+    }
+}
+
+/// Parse the three load averages from `/proc/loadavg`, keeping two decimals.
+pub fn parse_loadavg(text: str) -> LoadAverage fails { CpuError } {
+    let lines = text.lines()
+    if lines.len() == 0 {
+        fail cpu_fail_at(LOADAVG_PATH, 0, "empty load average file")
+    }
+    let tokens = lines[0].split_whitespace()
+    if tokens.len() < 3 {
+        fail cpu_fail_at(LOADAVG_PATH, 1, "expected three load averages")
+    }
+    LoadAverage {
+        one: parse_load_token(tokens[0], "1-minute")?,
+        five: parse_load_token(tokens[1], "5-minute")?,
+        fifteen: parse_load_token(tokens[2], "15-minute")?,
+    }
+}
+
+/// Best-effort CPU description from `/proc/cpuinfo`. Returns the first value
+/// for a recognised model field; malformed lines are simply skipped.
+pub fn parse_cpu_model(text: str) -> Option<str> {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        let Some(colon) = cpu_find_colon(line) else {
+            continue
+        }
+        let key = line[0..colon].trim()
+        let value = line[colon + 1..].trim()
+        if value.is_empty() {
+            continue
+        }
+        if key == "model name" || key == "Model" || key == "Hardware" || key == "Processor" {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn read_required(path: str) -> str needs { std.sys.Fs } fails { CpuError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cpu_fail_at(path, 0, "cannot read $path: $kind"),
+        std.Malformed { .. } => fail cpu_fail_at(path, 0, "$path is not valid UTF-8"),
+    }
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Validate the one sampling parameter shared by the CLI and reader.
+pub fn check_interval_ms(sample_ms: u64) -> u64 fails { CpuError } {
+    if sample_ms < 50 || sample_ms > 60000 {
+        fail CpuError {
+            source: "--sample-ms",
+            line: 0,
+            message: "sample interval must be between 50 and 60000 milliseconds",
+        }
+    }
+    sample_ms
+}
+
+/// Read two `/proc/stat` snapshots, sleep for `sample_ms`, and combine them with
+/// `/proc/loadavg` and best-effort CPU model information.
+pub fn read_cpu(sample_ms: u64) -> CpuReport needs { std.sys.Fs, std.sys.Clock } fails { CpuError } {
+    let interval = check_interval_ms(sample_ms)?
+    let before = parse_proc_stat(read_required(STAT_PATH)?)?
+    std.time.sleep(std.time.millis(interval.to_i64()))
+    let after = parse_proc_stat(read_required(STAT_PATH)?)?
+    let comparison = compare_samples(before, after)?
+    let load = parse_loadavg(read_required(LOADAVG_PATH)?)?
+    let model: Option<str> = match read_optional(CPUINFO_PATH) {
+        .Some(cpuinfo) => parse_cpu_model(cpuinfo),
+        .None => .None,
+    }
+    CpuReport {
+        logical_cpus: after.cores.len(),
+        overall: comparison.overall,
+        cores: comparison.cores,
+        warnings: comparison.warnings,
+        load,
+        model,
+        interval_ms: interval,
+    }
+}
+
+/// Stable, plain-text CPU report.
+pub fn render_cpu(report: CpuReport) -> str {
+    let out: str = ""
+    out.push("CPU  ${show_permille(report.overall.used_pm)} used  ")
+    out.push("(user ${show_permille(report.overall.user_pm)}, ")
+    out.push("system ${show_permille(report.overall.system_pm)}, ")
+    out.push("steal ${show_permille(report.overall.steal_pm)}, ")
+    out.push("idle ${show_permille(report.overall.idle_pm)})\n")
+    for core in report.cores {
+        out.push("cpu${core.id}  ${show_permille(core.usage.used_pm)} used  ")
+        out.push("(user ${show_permille(core.usage.user_pm)}, ")
+        out.push("system ${show_permille(core.usage.system_pm)}, ")
+        out.push("steal ${show_permille(core.usage.steal_pm)}, ")
+        out.push("idle ${show_permille(core.usage.idle_pm)})\n")
+    }
+    out.push("Load average  ${show_load(report.load.one)} ")
+    out.push("${show_load(report.load.five)} ${show_load(report.load.fifteen)}  ")
+    out.push("(${report.logical_cpus} logical CPUs, ${report.interval_ms} ms sample)\n")
+    if report.model is .Some(name) {
+        out.push("Model  $name\n")
+    }
+    out
+}
+
+priv fn show_load(value: u64) -> str {
+    let whole = value / 100
+    let frac = value % 100
+    if frac < 10 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}

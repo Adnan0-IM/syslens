@@ -1,0 +1,94 @@
+/// The only FFI boundary in SysLens: filesystem capacity through libc `statvfs`.
+namespace syslens
+
+/// Linux `struct statvfs` on supported 64-bit ABIs starts with eight unsigned-long
+/// counters. The remaining fields differ between libc implementations and are not
+/// needed. Pass an oversized, eight-byte-aligned buffer so trailing layout never
+/// matters, and read only the first five words. All-zero words are invalid input.
+@repr(C)
+priv struct StatvfsBuffer {
+    words: [u64; 32]
+}
+
+/// Low-level libc binding. It is public only so `main` and live tests can supply
+/// the FFI authority; callers should use [[read_fs_usage]].
+pub extern service StatvfsSys {
+    fn statvfs(path: std.ffi.CStr, mut buf: StatvfsBuffer) -> i32 fails { std.os.Errno } = "statvfs"
+}
+
+@derive(Copy, Eq)
+pub struct FsUsage {
+    pub total_bytes: u64
+    pub used_bytes: u64
+    pub available_bytes: u64
+}
+
+@derive(Eq)
+pub struct FsUsageError {
+    pub message: str
+}
+
+priv fn usage_error(message: str) -> FsUsageError {
+    FsUsageError { message: message.clone() }
+}
+
+/// Convert the leading `statvfs` words into byte counts. This is the testable
+/// arithmetic half of the FFI adapter.
+///
+/// Word 0 is `f_bsize`, 1 is `f_frsize`, 2 is `f_blocks`, 3 is `f_bfree`, and
+/// 4 is `f_bavail`. The fragment size is used when non-zero, otherwise the
+/// filesystem block size.
+pub fn usage_from_statvfs(words: [u64; 32], path: str) -> FsUsage fails { FsUsageError } {
+    let bsize = words[0]
+    let frsize = words[1]
+    let blocks = words[2]
+    let bfree = words[3]
+    let bavail = words[4]
+    let unit = if frsize != 0 { frsize } else { bsize }
+    if unit == 0 {
+        fail usage_error("$path: filesystem reported a zero block size")
+    }
+    if bfree > blocks {
+        fail usage_error("$path: filesystem reported more free blocks than total blocks")
+    }
+    if bavail > bfree {
+        fail usage_error("$path: filesystem reported more available blocks than free blocks")
+    }
+    let used_blocks = blocks - bfree
+    let total_bytes = try {
+        std.u64.checked_mul(blocks, unit)?
+    } catch {
+        std.Overflow {} => fail usage_error("$path: filesystem size overflows 64-bit bytes"),
+    }
+    let used_bytes = try {
+        std.u64.checked_mul(used_blocks, unit)?
+    } catch {
+        std.Overflow {} => fail usage_error("$path: used filesystem size overflows 64-bit bytes"),
+    }
+    let available_bytes = try {
+        std.u64.checked_mul(bavail, unit)?
+    } catch {
+        std.Overflow {} => fail usage_error("$path: available filesystem size overflows 64-bit bytes"),
+    }
+    FsUsage { total_bytes, used_bytes, available_bytes }
+}
+
+/// Query capacity for the filesystem containing a raw path. `label` is used only
+/// in diagnostics, so a mount point need not be valid UTF-8.
+pub fn read_fs_usage_bytes(path: [u8], label: str) -> FsUsage needs { StatvfsSys } fails { FsUsageError } {
+    let buf = StatvfsBuffer { words: [0; 32] }
+    provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try {
+            std.ffi.CStr.from_bytes(path)?
+        } catch {
+            std.Malformed { .. } => fail usage_error("$label: path contains an interior NUL byte"),
+        }
+        let _ = try {
+            StatvfsSys.statvfs(cpath, mut buf)?
+        } catch {
+            e => fail usage_error("$label: statvfs failed: $e"),
+        }
+    }
+    usage_from_statvfs(buf.words, label)?
+}
+

@@ -1,0 +1,57 @@
+/// Deterministic integer formatting shared by the reports.
+namespace syslens
+
+/// `a * b / c`, rounded to nearest with ties upward and saturated when the answer
+/// does not fit in `u64`. A zero divisor answers zero.
+priv fn ratio_rounded(a: u64, b: u64, c: u64) -> u64 {
+    if c == 0 {
+        return 0
+    }
+    try {
+        let (q, r) = std.u64.div_rem_wide(std.u64.mul_wide(a, b), c)?
+        if r >= c - r && q < std.u64.MAX { q + 1 } else { q }
+    } catch {
+        std.DivByZero {} => 0,
+        std.Overflow {} => std.u64.MAX,
+    }
+}
+
+/// `part / whole` as tenths of a percent (`0..=1000`). A zero or tiny denominator
+/// does not divide by zero.
+pub fn permille(part: u64, whole: u64) -> u64 {
+    if whole == 0 {
+        return 0
+    }
+    let value = ratio_rounded(part, 1000, whole)
+    std.num.min(value, 1000)
+}
+
+/// A permille value as a percentage with one decimal, such as `12.3%`.
+pub fn show_permille(value: u64) -> str {
+    let whole = value / 10
+    let frac = value % 10
+    "$whole.$frac%"
+}
+
+/// Byte counts in binary units with one decimal place once the value reaches 1 KiB.
+pub fn human_bytes(n: u64) -> str {
+    if n < 1024 {
+        return "${n} B"
+    }
+    let units: [str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"]
+    let unit: u64 = 1024
+    let idx: u64 = 0
+    while idx < 4 && n / unit >= 1024 {
+        unit *= 1024
+        idx += 1
+    }
+    let tenths = ratio_rounded(n, 10, unit)
+    if tenths >= 10240 && idx < 4 {
+        unit *= 1024
+        idx += 1
+        tenths = ratio_rounded(n, 10, unit)
+    }
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac ${units[idx]}"
+}

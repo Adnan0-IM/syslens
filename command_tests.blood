@@ -1,0 +1,134 @@
+namespace syslens
+
+priv fn usage_text(args: Vec<str>) -> str {
+    try {
+        let _ = cli.parse<Command>(args)?
+        "ok"
+    } catch {
+        u => cli.show(move u)
+    }
+}
+
+priv fn versioned_usage(args: Vec<str>) -> str {
+    try {
+        let _ = cli.parse_versioned<Command>(PROGRAM, VERSION, args)?
+        "ok"
+    } catch {
+        u => cli.show(move u)
+    }
+}
+
+priv fn cpu_ms(cmd: Command) -> Option<u64> {
+    match cmd {
+        Command.Cpu { sample_ms } => .Some(sample_ms),
+        _ => .None,
+    }
+}
+
+test "cli accepts each subcommand and the default sample interval" {
+    assert cpu_ms(cli.parse<Command>(["cpu"])?) == .Some(250)
+    assert cpu_ms(cli.parse<Command>(["cpu", "--sample-ms", "500"])?) == .Some(500)
+    assert cpu_ms(cli.parse<Command>(["memory"])?) == .None
+    assert cpu_ms(cli.parse<Command>(["disk"])?) == .None
+}
+
+test "cli rejects a missing, unknown, or malformed subcommand" {
+    let missing = usage_text([])
+    assert missing.contains("requires a subcommand")
+    let unknown = usage_text(["bogus"])
+    assert unknown.contains("unrecognized subcommand 'bogus'")
+    let bad_number = usage_text(["cpu", "--sample-ms", "soon"])
+    assert bad_number.contains("invalid value 'soon' for '--sample-ms <SAMPLE_MS>'")
+    assert bad_number.contains("expected a number")
+    let extra = usage_text(["memory", "extra"])
+    assert extra.contains("unexpected argument 'extra'")
+}
+
+test "cli help and version are reported through cli.Usage" {
+    let version = versioned_usage(["--version"])
+    assert version == "syslens 0.1.0\n"
+    let short_version = versioned_usage(["-V"])
+    assert short_version == "syslens 0.1.0\n"
+    let help = versioned_usage(["--help"])
+    assert help.contains("Inspect CPU, memory, and filesystem usage on Linux")
+    assert help.contains("Usage: syslens")
+    let cpu_help = versioned_usage(["cpu", "--help"])
+    assert cpu_help.contains("--sample-ms")
+    assert cpu_help.contains("50-60000")
+}
+
+test "memory command captures a clean report" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")?
+        let code = run_command(Command.Memory)
+        assert code == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let expected = "Memory  1.0 GiB total   512.0 MiB used   512.0 MiB available\nSwap    0 B total   0 B used\n"
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == expected
+    }
+}
+
+test "memory command reports a useful error and exit code" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Memory)
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: error: cannot read /proc/meminfo")
+        assert err.contains("(/proc/meminfo)")
+    }
+}
+
+test "cpu command rejects an out-of-range interval before reading procfs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Cpu { sample_ms: 10 })
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("sample interval must be between 50 and 60000 milliseconds")
+        assert err.contains("--sample-ms")
+    }
+}
+
+test "disk command prints successful rows and reports failed mounts as warnings" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        let mounts = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        mounts.push("2 1 0:2 / /proc rw - proc proc rw\n")
+        mounts.push("3 1 0:3 / /syslens-missing-mount rw - tmpfs tmpfs rw\n")
+        std.sys.write_text("/proc/self/mountinfo", mounts)?
+        let code = run_command(Command.Disk)
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("MOUNT")
+        assert out.contains("\n/      ext4")
+        assert !out.contains("/syslens-missing-mount")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: warning: /syslens-missing-mount: statvfs failed:")
+    }
+}
+
+test "disk command fails cleanly when mountinfo cannot be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Disk)
+        assert code == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.starts_with("syslens: error: cannot read /proc/self/mountinfo")
+        assert err.contains("(/proc/self/mountinfo)")
+    }
+}
+
+@target(os: "linux")
+test "cpu command samples live procfs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Stdio.Capture, StatvfsSys } {
+        let code = run_command(Command.Cpu { sample_ms: 50 })
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("CPU  ")
+        assert out.contains("Load average  ")
+        assert out.contains("50 ms sample)")
+    }
+}

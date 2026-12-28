@@ -1,0 +1,8 @@
+namespace syslens
+
+/// Entry point: parse the command line, then run the selected report.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    provide { StatvfsSys } {
+        cli.run_as<Command>(PROGRAM, VERSION) { cmd => run_command(cmd) }
+    }
+}

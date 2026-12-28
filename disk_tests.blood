@@ -1,0 +1,169 @@
+namespace syslens
+
+priv fn disk_error_of(text: str) -> DiskError {
+    try {
+        let bytes: [u8] = text
+        let _ = parse_mountinfo(bytes)?
+        DiskError { source: "", line: 0, message: "expected parse_mountinfo to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+test "mountinfo parses ordinary rows, optional fields, and octal escapes" {
+    let text = "36 35 98:0 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+    text.push("37 36 0:42 / /proc rw,nosuid,noexec - proc proc rw\n")
+    text.push("38 36 0:43 / /mnt/my\\040disk rw - vfat /dev/sdb1 rw\n")
+    text.push("39 36 0:44 / /mnt/back\\134slash rw - ext4 /dev/disk\\040by\\040id rw\n")
+    let data = bytes_of(text)
+    let mounts = parse_mountinfo(data)?
+    assert mounts.len() == 4
+    assert display_bytes(mounts[0].mount_point) == "/"
+    assert display_bytes(mounts[0].fs_type) == "ext4"
+    assert display_bytes(mounts[0].source) == "/dev/sda1"
+    assert display_bytes(mounts[1].fs_type) == "proc"
+    assert display_bytes(mounts[2].mount_point) == "/mnt/my disk"
+    assert display_bytes(mounts[3].mount_point) == "/mnt/back\\\\slash"
+    assert display_bytes(mounts[3].source) == "/dev/disk by id"
+}
+
+test "mountinfo keeps non-UTF-8 path bytes and escapes them only for display" {
+    let data = bytes_of("40 35 0:45 / /mnt/\\377 rw - ext4 /dev/sda1 rw\n")
+    let mounts = parse_mountinfo(data)?
+    assert mounts.len() == 1
+    assert mounts[0].mount_point.len() == 6
+    assert display_bytes(mounts[0].mount_point) == "/mnt/\\xff"
+}
+
+test "mountinfo display escapes controls, non-ASCII bytes, and backslashes" {
+    let raw: [u8] = [65, 10, 9, 92, 127, 128, 0xff]
+    assert display_bytes(raw) == "A\\x0a\\x09\\\\\\x7f\\x80\\xff"
+}
+
+test "mountinfo trailing line without newline and blank lines are accepted" {
+    let data = bytes_of("36 35 98:0 / / rw - ext4 /dev/sda1 rw\n\n37 36 0:42 / /boot rw - ext4 /dev/sda2 rw")
+    let mounts = parse_mountinfo(data)?
+    assert mounts.len() == 2
+    assert display_bytes(mounts[1].mount_point) == "/boot"
+}
+
+test "mountinfo rejects malformed rows and escapes with line numbers" {
+    let e = disk_error_of("not a mount row\n")
+    assert e.line == 1 && e.message.contains("followed by ' - '")
+
+    let e = disk_error_of("36 35 98:0 / - ext4 /dev/sda1 rw\n")
+    assert e.line == 1 && e.message.contains("at least five fields")
+
+    let e = disk_error_of("36 35 98:0 / / rw - ext4\n")
+    assert e.line == 1 && e.message.contains("filesystem type and source")
+
+    let e = disk_error_of("36 35 98:0 / relative rw - ext4 /dev/sda1 rw\n")
+    assert e.line == 1 && e.message.contains("absolute path")
+
+    let e = disk_error_of("36 35 98:0 / /mnt/\\04 rw - ext4 /dev/sda1 rw\n")
+    assert e.line == 1 && e.message.contains("truncated octal escape")
+
+    let e = disk_error_of("36 35 98:0 / /mnt/\\089 rw - ext4 /dev/sda1 rw\n")
+    assert e.line == 1 && e.message.contains("invalid octal escape")
+
+    let e = disk_error_of("36 35 98:0 / /mnt/\\000 rw - ext4 /dev/sda1 rw\n")
+    assert e.line == 1 && e.message.contains("NUL byte")
+
+    let e = disk_error_of("36 35 98:0 / /mnt/\\400 rw - ext4 /dev/sda1 rw\n")
+    assert e.line == 1 && e.message.contains("above 255")
+
+    let e = disk_error_of("36 35 98:0 / /a rw - ext4 /dev/a rw\n37 36 0:1 / /b rw - ext4 /dev/b rw\nbad\n")
+    assert e.line == 3
+}
+
+test "pseudo filesystems are filtered but tmpfs and overlay remain" {
+    assert is_pseudo_fs(b"proc") && is_pseudo_fs(b"sysfs") && is_pseudo_fs(b"cgroup2")
+    assert !is_pseudo_fs(b"ext4") && !is_pseudo_fs(b"tmpfs") && !is_pseudo_fs(b"overlay") && !is_pseudo_fs(b"nfs")
+    assert !is_pseudo_fs(b"procfs")
+}
+
+test "filesystem use percentage excludes reserved free blocks from the denominator" {
+    let usage = FsUsage { total_bytes: 1000, used_bytes: 600, available_bytes: 300 }
+    assert usage_permille(usage) == 667
+    let empty = FsUsage { total_bytes: 0, used_bytes: 0, available_bytes: 0 }
+    assert usage_permille(empty) == 0
+    let full = FsUsage { total_bytes: 1000, used_bytes: 1000, available_bytes: 0 }
+    assert usage_permille(full) == 1000
+}
+
+test "disk rendering prints aligned capacity rows" {
+    let report = DiskReport {
+        entries: [
+            DiskEntry {
+                mount_point: bytes_of("/"),
+                fs_type: bytes_of("ext4"),
+                source: bytes_of("/dev/sda1"),
+                usage: FsUsage {
+                    total_bytes: 100 * 1073741824,
+                    used_bytes: 40 * 1073741824,
+                    available_bytes: 50 * 1073741824,
+                },
+            },
+            DiskEntry {
+                mount_point: bytes_of("/mnt/data"),
+                fs_type: bytes_of("xfs"),
+                source: bytes_of("/dev/sdb1"),
+                usage: FsUsage {
+                    total_bytes: 1099511627776,
+                    used_bytes: 274877906944,
+                    available_bytes: 824633720832,
+                },
+            },
+        ],
+        warnings: [],
+    }
+    let text = render_disk(report)
+    assert text.starts_with("MOUNT      TYPE       SIZE       USED      AVAIL   USE%  SOURCE\n")
+    assert text.contains("/          ext4  100.0 GiB   40.0 GiB   50.0 GiB  44.4%  /dev/sda1\n")
+    assert text.contains("/mnt/data  xfs     1.0 TiB  256.0 GiB  768.0 GiB  25.0%  /dev/sdb1\n")
+    assert text.ends_with("/dev/sdb1\n")
+}
+
+test "disk rendering handles an empty report" {
+    let report = DiskReport { entries: [], warnings: [] }
+    assert render_disk(report) == "No matching mounted filesystems.\n"
+}
+
+@target(os: "linux")
+test "collect_disk skips pseudo filesystems and reports a failed mount as a warning" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        let text = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        text.push("2 1 0:2 / /proc rw - proc proc rw\n")
+        text.push("3 1 0:3 / /syslens-missing-mount rw - tmpfs tmpfs rw\n")
+        std.sys.write_text("/proc/self/mountinfo", text)?
+        provide { StatvfsSys } {
+            let report = collect_disk()?
+            assert report.entries.len() == 1
+            assert display_bytes(report.entries[0].mount_point) == "/"
+            assert report.warnings.len() == 1
+            assert report.warnings[0].contains("/syslens-missing-mount")
+            assert report.warnings[0].contains("statvfs failed")
+        }
+    }
+}
+
+@target(os: "linux")
+test "collect_disk reports an unreadable mount table" {
+    provide { std.sys.MemFs } {
+        provide { StatvfsSys } {
+            let e = try {
+                let _ = collect_disk()?
+                DiskError { source: "", line: 0, message: "expected collect_disk to fail" }
+            } catch {
+                e => e
+            }
+            assert e.source == "/proc/self/mountinfo" && e.line == 0
+            assert e.message.contains("cannot read /proc/self/mountinfo")
+        }
+    }
+}

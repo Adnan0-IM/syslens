@@ -1,0 +1,214 @@
+namespace syslens
+
+priv fn zero_counters() -> CpuCounters {
+    CpuCounters {
+        user: 0,
+        nice: 0,
+        system: 0,
+        idle: 0,
+        iowait: 0,
+        irq: 0,
+        softirq: 0,
+        steal: 0,
+    }
+}
+
+priv fn make_counters(user: u64, nice: u64, system: u64, idle: u64, iowait: u64, irq: u64, softirq: u64, steal: u64) -> CpuCounters {
+    CpuCounters { user, nice, system, idle, iowait, irq, softirq, steal }
+}
+
+priv fn cpu_error_of(text: str) -> CpuError {
+    try {
+        let _ = parse_proc_stat(text)?
+        CpuError { source: "", line: 0, message: "expected parse_proc_stat to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn usage_error_of(prev: CpuCounters, next: CpuCounters) -> CpuError {
+    try {
+        let _ = usage_between(prev, next)?
+        CpuError { source: "", line: 0, message: "expected usage_between to fail" }
+    } catch {
+        e => e
+    }
+}
+
+priv fn load_error_of(text: str) -> CpuError {
+    try {
+        let _ = parse_loadavg(text)?
+        CpuError { source: "", line: 0, message: "expected parse_loadavg to fail" }
+    } catch {
+        e => e
+    }
+}
+
+test "proc_stat parses aggregate and per-cpu rows and ignores other counters" {
+    let text = "cpu  100 20 30 400 50 6 7 8 9 10\n"
+    text.push("cpu0 60 10 20 200 30 4 5 6 7 8\n")
+    text.push("cpu1 40 10 10 200 20 2 2 2 2 2\n")
+    text.push("intr 12345 1 2 3\n")
+    text.push("ctxt 99\n")
+    let sample = parse_proc_stat(text)?
+    assert sample.overall == make_counters(100, 20, 30, 400, 50, 6, 7, 8)
+    assert sample.cores.len() == 2
+    assert sample.cores[0].id == 0 && sample.cores[0].counters == make_counters(60, 10, 20, 200, 30, 4, 5, 6)
+    assert sample.cores[1].id == 1 && sample.cores[1].counters.idle == 200
+}
+
+test "proc_stat accepts old kernels with only four counters" {
+    let sample = parse_proc_stat("cpu 1 2 3 4\ncpu0 1 2 3 4\n")?
+    assert sample.overall == make_counters(1, 2, 3, 4, 0, 0, 0, 0)
+    assert sample.cores[0].counters == sample.overall
+}
+
+test "proc_stat rejects malformed and incomplete rows" {
+    let e = cpu_error_of("cpu 1 2 3\n")
+    assert e.line == 1 && e.message.contains("at least four counters")
+
+    let e = cpu_error_of("cpu 1 2 x 4\n")
+    assert e.line == 1 && e.message.contains("invalid CPU counter 'x'")
+
+    let e = cpu_error_of("cpu 1 2 3 4\ncpu0 1 2 3 4\ncpu0 5 6 7 8\n")
+    assert e.line == 3 && e.message.contains("duplicate cpu0")
+
+    let e = cpu_error_of("cpu 1 2 3 4\ncpu 5 6 7 8\n")
+    assert e.line == 2 && e.message.contains("duplicate aggregate")
+
+    let e = cpu_error_of("cpu-foo 1 2 3 4\n")
+    assert e.line == 1 && e.message.contains("invalid CPU label")
+
+    let e = cpu_error_of("intr 1 2 3\n")
+    assert e.line == 0 && e.message.contains("missing aggregate")
+
+    let e = cpu_error_of("cpu 18446744073709551616 0 0 0\n")
+    assert e.line == 1 && e.message.contains("too large")
+}
+
+test "usage_between computes counters by category" {
+    let prev = zero_counters()
+    let next = make_counters(100, 50, 100, 600, 50, 20, 30, 50)
+    let usage = usage_between(prev, next)?
+    assert usage.used_pm == 350
+    assert usage.user_pm == 150
+    assert usage.system_pm == 150
+    assert usage.steal_pm == 50
+    assert usage.idle_pm == 650
+}
+
+test "usage_between treats iowait as idle time" {
+    let usage = usage_between(zero_counters(), make_counters(0, 0, 0, 300, 700, 0, 0, 0))?
+    assert usage.used_pm == 0 && usage.idle_pm == 1000
+}
+
+test "usage_between refuses zero intervals, backwards counters, and overflow" {
+    let e = usage_error_of(zero_counters(), zero_counters())
+    assert e.message.contains("no CPU time elapsed")
+
+    let prev = make_counters(10, 0, 0, 0, 0, 0, 0, 0)
+    let next = make_counters(9, 0, 0, 0, 0, 0, 0, 0)
+    let e = usage_error_of(prev, next)
+    assert e.message.contains("user counter went backwards")
+
+    let next = make_counters(std.u64.MAX, 0, 1, 0, 0, 0, 0, 0)
+    let e = usage_error_of(zero_counters(), next)
+    assert e.message.contains("overflows")
+}
+
+test "compare_samples skips vanished, bad, and backward cores with warnings" {
+    let prev = CpuSample {
+        overall: zero_counters(),
+        cores: [
+            CpuCore { id: 0, counters: zero_counters() },
+            CpuCore { id: 1, counters: make_counters(10, 0, 0, 10, 0, 0, 0, 0) },
+            CpuCore { id: 2, counters: zero_counters() },
+        ],
+    }
+    let next = CpuSample {
+        overall: make_counters(0, 0, 0, 10, 0, 0, 0, 0),
+        cores: [
+            CpuCore { id: 0, counters: make_counters(0, 0, 0, 10, 0, 0, 0, 0) },
+            CpuCore { id: 1, counters: make_counters(9, 0, 0, 11, 0, 0, 0, 0) },
+        ],
+    }
+    let result = compare_samples(prev, next)?
+    assert result.overall.used_pm == 0
+    assert result.cores.len() == 1
+    assert result.cores[0].id == 0
+    assert result.warnings.len() == 2
+    assert result.warnings[0].contains("cpu1")
+    assert result.warnings[1].contains("cpu2 disappeared")
+}
+
+test "loadavg parses decimals into hundredths" {
+    let load = parse_loadavg("0.42 0.31 0.25 1/528 12345\n")?
+    assert load.one == 42 && load.five == 31 && load.fifteen == 25
+    let load = parse_loadavg("2.00 3 10.5 extras are ignored\n")?
+    assert load.one == 200 && load.five == 300 && load.fifteen == 1050
+}
+
+test "loadavg rejects malformed values" {
+    assert load_error_of("").message.contains("empty")
+    assert load_error_of("0.1 0.2").message.contains("expected three")
+    assert load_error_of("-1.00 0.1 0.2").message.contains("invalid 1-minute")
+    assert load_error_of("1. 0.1 0.2").message.contains("invalid 1-minute")
+    assert load_error_of("1.2.3 0.1 0.2").message.contains("invalid 1-minute")
+    assert load_error_of("99999999999999999999.00 0.1 0.2").message.contains("too large")
+}
+
+test "cpu model picks a recognised field" {
+    let text = "processor : 0\nmodel name : Example CPU @ 2.0GHz\n"
+    assert parse_cpu_model(text) == .Some("Example CPU @ 2.0GHz")
+    let text = "processor : 0\nHardware : Example Board\n"
+    assert parse_cpu_model(text) == .Some("Example Board")
+    assert parse_cpu_model("processor : 0\n").is_none()
+}
+
+priv fn interval_error(ms: u64) -> CpuError {
+    try {
+        let _ = check_interval_ms(ms)?
+        CpuError { source: "", line: 0, message: "expected check_interval_ms to fail" }
+    } catch {
+        e => e
+    }
+}
+
+test "sample interval is bounded" {
+    assert check_interval_ms(50)? == 50
+    assert check_interval_ms(60000)? == 60000
+    assert interval_error(49).message.contains("between 50 and 60000")
+    assert interval_error(60001).message.contains("between 50 and 60000")
+}
+
+test "cpu rendering includes aggregate, cores, load, and model" {
+    let report = CpuReport {
+        logical_cpus: 2,
+        overall: CpuUsage { used_pm: 350, user_pm: 150, system_pm: 150, steal_pm: 50, idle_pm: 650 },
+        cores: [CoreUsage { id: 0, usage: CpuUsage { used_pm: 500, user_pm: 400, system_pm: 100, steal_pm: 0, idle_pm: 500 } }],
+        warnings: [],
+        load: LoadAverage { one: 42, five: 31, fifteen: 25 },
+        model: .Some("Example CPU"),
+        interval_ms: 250,
+    }
+    let expected = "CPU  35.0% used  (user 15.0%, system 15.0%, steal 5.0%, idle 65.0%)\n"
+    expected.push("cpu0  50.0% used  (user 40.0%, system 10.0%, steal 0.0%, idle 50.0%)\n")
+    expected.push("Load average  0.42 0.31 0.25  (2 logical CPUs, 250 ms sample)\n")
+    expected.push("Model  Example CPU\n")
+    assert render_cpu(report) == expected
+}
+
+test "cpu rendering pads low load values and omits an unknown model" {
+    let report = CpuReport {
+        logical_cpus: 1,
+        overall: CpuUsage { used_pm: 0, user_pm: 0, system_pm: 0, steal_pm: 0, idle_pm: 1000 },
+        cores: [],
+        warnings: [],
+        load: LoadAverage { one: 5, five: 9, fifteen: 100 },
+        model: .None,
+        interval_ms: 50,
+    }
+    let text = render_cpu(report)
+    assert text.contains("Load average  0.05 0.09 1.00  (1 logical CPUs, 50 ms sample)\n")
+    assert !text.contains("Model")
+}
